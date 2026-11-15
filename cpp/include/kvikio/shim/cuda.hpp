@@ -121,6 +121,7 @@ class cudaAPI {
   decltype(cuLaunchHostFunc)* LaunchHostFunc{nullptr};
   // Appended after the existing members so their offsets do not change.
   decltype(cuStreamWaitEvent)* StreamWaitEvent{nullptr};
+  decltype(cuStreamQuery)* StreamQuery{nullptr};
 
  private:
   cudaAPI();
