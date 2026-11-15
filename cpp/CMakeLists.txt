@@ -263,6 +263,7 @@ if(KvikIO_REMOTE_SUPPORT)
     "src/detail/crypto.cpp"
     "src/detail/curl_header_list.cpp"
     "src/detail/curl_share.cpp"
+    "src/io/curl_engine.cpp"
     "src/detail/http_retry.cpp"
     "src/detail/multi_poll_reactor.cpp"
     "src/detail/remote_callback.cpp"

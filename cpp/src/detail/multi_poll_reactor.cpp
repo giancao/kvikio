@@ -89,6 +89,19 @@ RemoteMultiTransfer::~RemoteMultiTransfer()
   }
 }
 
+void RemoteMultiTransfer::report_failed(std::exception_ptr eptr) noexcept
+{
+  if (hooks != nullptr) {
+    hooks->fail(std::move(eptr));
+    return;
+  }
+  try {
+    aggregate->on_subrange_failed(std::move(eptr));
+  } catch (...) {
+    KVIKIO_LOG_ERROR("RemoteMultiTransfer: reporting a failure threw");
+  }
+}
+
 RemoteMultiAggregateContext::RemoteMultiAggregateContext(std::size_t num_subranges)
   : _subranges_left{num_subranges}
 {
@@ -242,6 +255,15 @@ bool MultiPollReactor::try_admit(std::unique_ptr<RemoteMultiTransfer>& transfer,
     return false;
   }
 
+  if (transfer->hooks != nullptr) {
+    auto const admission = transfer->hooks->admit(*transfer);
+    if (admission == RemoteMultiTransferHooks::Admission::DEFERRED) {
+      pass.outcome.deferred_for_resource = true;
+      return false;
+    }
+    if (admission == RemoteMultiTransferHooks::Admission::FAILED) { return true; }
+  }
+
   // Gate 2 caps bounce-buffer use per (reactor thread, CUDA context) across all pipeline phases. A
   // limiter slot is freed at libcurl completion, but the buffer stays in flight until the H2D copy
   // completes and the recycle callback fires.
@@ -264,7 +286,7 @@ bool MultiPollReactor::try_admit(std::unique_ptr<RemoteMultiTransfer>& transfer,
   try {
     transfer->curl->refresh_per_attempt_headers();
   } catch (...) {
-    transfer->aggregate->on_subrange_failed(std::current_exception());
+    transfer->report_failed(std::current_exception());
     return true;
   }
 
@@ -379,6 +401,11 @@ void MultiPollReactor::settle_transfer(std::unique_ptr<RemoteMultiTransfer> tran
   std::exception_ptr error;
   try {
     if (result == CURLE_OK && !transfer->ctx.overflow_error) {
+      if (transfer->hooks != nullptr) {
+        transfer->hooks->complete(*transfer, _curl_multi);
+        transfer->physical_recorder->finish(transfer->ctx.size);
+        return;
+      }
       if (transfer->is_device) { stage_device_copy(*transfer); }
       // Before the aggregate, which may make the caller's future ready.
       transfer->physical_recorder->finish(transfer->ctx.size);
@@ -417,7 +444,7 @@ void MultiPollReactor::settle_transfer(std::unique_ptr<RemoteMultiTransfer> tran
     error = std::current_exception();
   }
   transfer->physical_recorder.reset();
-  transfer->aggregate->on_subrange_failed(error);
+  transfer->report_failed(error);
 }
 
 std::size_t MultiPollReactor::reap_completions(PassOutcome& outcome)
@@ -511,12 +538,14 @@ void MultiPollReactor::requeue_for_retry(std::unique_ptr<RemoteMultiTransfer> tr
 {
   using BounceBufferCache = BounceBufferCachePerThreadAndContext<CudaPinnedAllocator>;
 
-  // Extend the lifetime of aggregate (a shared pointer).
+  // Extend the lifetime of aggregate (a shared pointer). Null for an engine's transfer.
   auto aggregate = transfer->aggregate;
+  auto* hooks    = transfer->hooks.get();
 
   try {
     transfer->attachment.reset();
     transfer->slot.reset();
+    if (hooks != nullptr) { hooks->reset_for_retry(*transfer); }
 
     if (transfer->is_device && transfer->buffer.get() != nullptr) {
       PushAndPopContext c(transfer->device_ctx);
@@ -526,10 +555,16 @@ void MultiPollReactor::requeue_for_retry(std::unique_ptr<RemoteMultiTransfer> tr
 
     transfer->ctx.reset_for_retry();
     transfer->curl->clear_error_message();
+    transfer->curl->clear_error_message();
     transfer->ready_at = ready_at;
     _pending.push_back(std::move(transfer));
   } catch (...) {
-    aggregate->on_subrange_failed(std::current_exception());
+    // `transfer` is still owned here whenever something above threw, so its hooks are alive.
+    if (aggregate != nullptr) {
+      aggregate->on_subrange_failed(std::current_exception());
+    } else if (hooks != nullptr) {
+      hooks->fail(std::current_exception());
+    }
   }
 }
 
@@ -539,13 +574,13 @@ void MultiPollReactor::fail_all_pending(std::exception_ptr eptr)
   while (!_pending.empty()) {
     auto transfer = std::move(_pending.front());
     _pending.pop_front();
-    transfer->aggregate->on_subrange_failed(eptr);
+    transfer->report_failed(eptr);
   }
 
   // In-flight is touched only by the I/O thread, which is us, so no lock needed.
   for (auto& in_flight_entry : _in_flight) {
     in_flight_entry.second->physical_recorder.reset();
-    in_flight_entry.second->aggregate->on_subrange_failed(eptr);
+    in_flight_entry.second->report_failed(eptr);
   }
   _in_flight.clear();
 }
@@ -639,7 +674,7 @@ void MultiReactorPool::return_to_queue(std::unique_ptr<RemoteMultiTransfer> tran
       }
     }
   }
-  transfer->aggregate->on_subrange_failed(fail_reason);
+  transfer->report_failed(fail_reason);
 }
 
 void MultiReactorPool::wake_all_reactors() noexcept
@@ -665,7 +700,7 @@ void MultiReactorPool::submit_pread(std::vector<std::unique_ptr<RemoteMultiTrans
   }
   if (fail_reason) {
     for (auto& transfer : transfers) {
-      transfer->aggregate->on_subrange_failed(fail_reason);
+      transfer->report_failed(fail_reason);
     }
     return;
   }
@@ -706,7 +741,7 @@ void MultiReactorPool::signal_death(std::exception_ptr eptr) noexcept
       _queue_size_hint.store(0, std::memory_order_relaxed);
     }
     for (auto& transfer : queued) {
-      transfer->aggregate->on_subrange_failed(eptr);
+      transfer->report_failed(eptr);
     }
   }
 
