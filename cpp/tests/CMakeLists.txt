@@ -215,7 +215,15 @@ endif()
 if(TARGET kvikio_engine_uring)
   # Uses the plugin by name only; the dependency makes sure it is built, and the include path
   # serves the reactor header the diagnostics interface refers to.
+  include(FetchContent)
+  FetchContent_Declare(
+    kvikio_stdexec
+    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
+    GIT_TAG d82c1708ccd531a1053f263f78d1d56df4e30587
+    SOURCE_SUBDIR header_only)
+  FetchContent_MakeAvailable(kvikio_stdexec)
   kvikio_add_test(NAME IO_URING_ENGINE_TEST SOURCES test_io_uring_engine.cpp)
+  target_include_directories(IO_URING_ENGINE_TEST SYSTEM PRIVATE "${kvikio_stdexec_SOURCE_DIR}/include")
   add_dependencies(IO_URING_ENGINE_TEST kvikio_engine_uring)
   target_link_libraries(IO_URING_ENGINE_TEST PRIVATE kvikio_engine_thirdparty PkgConfig::KVIKIO_LIBURING)
 endif()

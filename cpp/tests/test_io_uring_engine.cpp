@@ -7,6 +7,7 @@
 // only the engine interface and the header-only diagnostics interface.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -21,7 +22,9 @@
 #include <gtest/gtest.h>
 #include <kvikio/io/engine_registry.hpp>
 #include <kvikio/io/errors.hpp>
+#include <kvikio/io/local_file.hpp>
 #include <kvikio/io/uring/uring_engine.hpp>
+#include <stdexec/coroutine.hpp>
 
 #include "utils/test_staging.hpp"
 #include "utils/utils.hpp"
@@ -273,4 +276,35 @@ TEST_F(UringEngineTest, shutdown_rejects_later_requests)
   std::vector<prepared_io_slice> slices;
   slices.emplace_back(range{0, 1}, host_buffer{&byte});
   EXPECT_ANY_THROW(eng->read(*object, std::move(slices)).get(30s));
+}
+
+TEST_F(UringEngineTest, local_sender_demo_reads_a_footer_and_scans_with_two_buffers)
+{
+  SELECT_OR_SKIP(eng);
+  // Standalone KvikIO client. The registry has already started its local
+  // io_uring engine with this fixture's staging source.
+  local::io_context io{*eng};
+  auto file = io.open(path);
+  std::array<std::uint8_t, 16> footer{};
+  auto footer_read =
+    io.read(file, {{file->size() - footer.size(), footer.size()}, host_view{footer}});
+  ASSERT_EQ(std::get<0>(stdexec::sync_wait(std::move(footer_read)).value()), footer.size());
+  EXPECT_TRUE(std::ranges::equal(footer, pattern_bytes(file_bytes - footer.size(), footer.size())));
+
+  // Scan a larger range with two reusable buffers. A coroutine can await the
+  // same next() sender that a synchronous consumer passes to sync_wait().
+  std::array<std::uint8_t, 128> left{}, right{};
+  auto stream =
+    io.stream_read(file, {{17, 1027}}, buffer_ring{{host_view{left}, host_view{right}}});
+  auto scan = [](read_stream& input) -> stdexec::task<std::vector<std::uint8_t>> {
+    std::vector<std::uint8_t> result;
+    while (auto chunk = co_await input.next()) {
+      auto bytes = chunk->bytes();
+      result.insert(result.end(), bytes.begin(), bytes.end());
+      chunk.reset();  // The next prefetch can now reuse this slot.
+    }
+    co_await input.close();
+    co_return result;
+  };
+  EXPECT_EQ(std::get<0>(stdexec::sync_wait(scan(stream)).value()), pattern_bytes(17, 1027));
 }
