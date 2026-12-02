@@ -15,6 +15,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -307,4 +308,33 @@ TEST_F(UringEngineTest, local_sender_demo_reads_a_footer_and_scans_with_two_buff
     co_return result;
   };
   EXPECT_EQ(std::get<0>(stdexec::sync_wait(scan(stream)).value()), pattern_bytes(17, 1027));
+}
+
+TEST_F(UringEngineTest, rejected_cpu_submission_releases_the_next_write_and_flush)
+{
+  SELECT_OR_SKIP(eng);
+  auto file   = eng->open_for_write(path, {});
+  auto writes = local::detail::make_queue(*eng, file);
+  std::array<std::uint8_t, 4> bytes{1, 2, 3, 4};
+  detail::dispatch_job pending;
+  auto failed = local::detail::enqueue(writes,
+                                       {{{0, 4}, bytes}},
+                                       io_priority::automatic,
+                                       direct_io_policy::automatic,
+                                       local::gds_policy::automatic,
+                                       false,
+                                       [&](detail::dispatch_job job) { pending = std::move(job); });
+  auto last   = local::detail::enqueue(writes,
+                                       {{{4, 4}, bytes}},
+                                     io_priority::automatic,
+                                     direct_io_policy::buffered,
+                                     local::gds_policy::automatic,
+                                     true,
+                                       {});
+  ASSERT_TRUE(pending);
+  std::jthread scheduler([job = std::move(pending)] {
+    job(std::make_exception_ptr(std::runtime_error("submission rejected")));
+  });
+  EXPECT_THROW(std::move(failed).get(5s), std::runtime_error);
+  EXPECT_EQ(std::move(last).get(5s), 4u);
 }

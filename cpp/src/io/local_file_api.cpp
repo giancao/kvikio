@@ -266,10 +266,13 @@ struct write_queue : std::enable_shared_from_this<write_queue> {
         stage   = writing;
         if (!active->slices.empty()) {
           auto issue = [this, p = active.get()](std::exception_ptr e) noexcept {
+            // The completion can retire p on another drainer. Own the callback
+            // on this stack before publishing either a dispatch error or bytes.
+            auto written = std::move(p->written);
             if (e)
-              std::move(p->written)(exec::try_t<std::size_t>{e});
+              std::move(written)(exec::try_t<std::size_t>{e});
             else
-              backend.write(*file, std::move(p->slices)).install_callback(std::move(p->written));
+              backend.write(*file, std::move(p->slices)).install_callback(std::move(written));
           };
           try {
             if (active->dispatch)
