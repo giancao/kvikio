@@ -227,6 +227,8 @@ class uring_reactor {
 
   ~uring_reactor();
 
+  [[nodiscard]] static std::string init_error_hint(int errc);
+
   uring_reactor(uring_reactor const&)            = delete;
   uring_reactor& operator=(uring_reactor const&) = delete;
 

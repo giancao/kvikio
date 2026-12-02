@@ -5,9 +5,8 @@
 
 #pragma once
 
-#include <kvikio/shim/utils.hpp>
-
 #include <pthread.h>
+#include <sched.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -27,9 +26,9 @@
  * caller the same three lines --- truncate the name because pthread caps it at
  * 16 bytes, populate a @c cpu_set_t from a list of ids, hand-check the return
  * code --- and to give every subsystem the same story about what happens on
- * failure.  Every entry point is @c noexcept and returns @c false on failure:
- * these knobs are best-effort telemetry / tuning, never load-bearing, and a
- * subsystem that decides otherwise can still test the return.
+ * failure.  The non-owning setters are @c noexcept and return @c false on failure:
+ * these knobs are best-effort telemetry / tuning, and a
+ * subsystem that requires placement can test the return or use the throwing scoped guard.
  *
  * The pthread-handle-taking overloads are the primitive; the @c std::thread
  * and @c std::jthread overloads forward to them, and the "current thread"
@@ -51,18 +50,18 @@ inline constexpr std::size_t max_thread_name_len = 15;
 /// Set the name of @p handle.  Names longer than @ref max_thread_name_len are
 /// truncated.  Returns @c false when @c pthread_setname_np refuses the name
 /// (only when it is @c nullptr in practice, since we truncate before calling).
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_name(pthread_t handle, std::string_view name) noexcept;
+[[nodiscard]] bool set_thread_name(pthread_t handle, std::string_view name) noexcept;
 
 /// Set the name of @p t.  Undefined if @p t is not @c joinable().
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_name(std::thread& t, std::string_view name) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_name(std::jthread& t, std::string_view name) noexcept;
+[[nodiscard]] bool set_thread_name(std::thread& t, std::string_view name) noexcept;
+[[nodiscard]] bool set_thread_name(std::jthread& t, std::string_view name) noexcept;
 
 /// Set the name of the calling thread.
-[[nodiscard]] KVIKIO_EXPORT bool set_current_thread_name(std::string_view name) noexcept;
+[[nodiscard]] bool set_current_thread_name(std::string_view name) noexcept;
 
 /// Read the name of @p handle.  Returns an empty string on failure.
-[[nodiscard]] KVIKIO_EXPORT std::string get_thread_name(pthread_t handle) noexcept;
-[[nodiscard]] KVIKIO_EXPORT std::string get_current_thread_name() noexcept;
+[[nodiscard]] std::string get_thread_name(pthread_t handle) noexcept;
+[[nodiscard]] std::string get_current_thread_name() noexcept;
 
 // ---------------------------------------------------------------------------
 // CPU affinity
@@ -73,15 +72,31 @@ inline constexpr std::size_t max_thread_name_len = 15;
 /// the CPU list themselves.  Ids are the same as @c sched_setaffinity's ---
 /// zero-based logical CPU numbers.  Ids outside @c CPU_SETSIZE are silently
 /// skipped.  Returns @c false on syscall failure.
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_affinity(pthread_t handle, std::span<int const> cpu_ids) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_affinity(std::thread& t, std::span<int const> cpu_ids) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_affinity(std::jthread& t, std::span<int const> cpu_ids) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_current_thread_affinity(std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_thread_affinity(pthread_t handle, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_thread_affinity(std::thread& t, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_thread_affinity(std::jthread& t, std::span<int const> cpu_ids) noexcept;
+[[nodiscard]] bool set_current_thread_affinity(std::span<int const> cpu_ids) noexcept;
 
 /// Read the affinity mask of @p handle as the list of allowed CPU ids.
 /// Returns an empty vector on failure (including a failed allocation of the list).
-[[nodiscard]] KVIKIO_EXPORT std::vector<int> get_thread_affinity(pthread_t handle) noexcept;
-[[nodiscard]] KVIKIO_EXPORT std::vector<int> get_current_thread_affinity() noexcept;
+[[nodiscard]] std::vector<int> get_thread_affinity(pthread_t handle) noexcept;
+[[nodiscard]] std::vector<int> get_current_thread_affinity() noexcept;
+
+/// Apply an exact CPU mask to the calling thread for a startup scope, then restore its
+/// original mask. Does not change CUDA/device/TLS state. Empty is a no-op. Construction
+/// throws before user work if the requested mask cannot be applied exactly; destruction
+/// restores without allocating or throwing. Must be destroyed on its constructing thread.
+class scoped_thread_affinity {
+ public:
+  explicit scoped_thread_affinity(std::span<int const> cpus);
+  ~scoped_thread_affinity();
+  scoped_thread_affinity(scoped_thread_affinity const&)            = delete;
+  scoped_thread_affinity& operator=(scoped_thread_affinity const&) = delete;
+
+ private:
+  cpu_set_t _saved{};
+  bool _restore = false;
+};
 
 // ---------------------------------------------------------------------------
 // scheduling policy and priority
@@ -112,16 +127,16 @@ enum class scheduling_policy : std::uint8_t {
 /// @c 0; for the real-time policies it must be in @c [1, 99].  Returns
 /// @c false on syscall failure --- most commonly @c EPERM when a real-time
 /// policy is requested without @c CAP_SYS_NICE.
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_scheduling(pthread_t handle,
+[[nodiscard]] bool set_thread_scheduling(pthread_t handle,
                                          scheduling_policy policy,
                                          int priority) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_scheduling(std::thread& t,
+[[nodiscard]] bool set_thread_scheduling(std::thread& t,
                                          scheduling_policy policy,
                                          int priority) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_thread_scheduling(std::jthread& t,
+[[nodiscard]] bool set_thread_scheduling(std::jthread& t,
                                          scheduling_policy policy,
                                          int priority) noexcept;
-[[nodiscard]] KVIKIO_EXPORT bool set_current_thread_scheduling(scheduling_policy policy, int priority) noexcept;
+[[nodiscard]] bool set_current_thread_scheduling(scheduling_policy policy, int priority) noexcept;
 
 /// One reading of a thread's current scheduling state.
 struct scheduling_info {
@@ -131,8 +146,8 @@ struct scheduling_info {
 
 /// Read the scheduling policy and priority of @p handle.  Returns
 /// @c std::nullopt on syscall failure.
-[[nodiscard]] KVIKIO_EXPORT std::optional<scheduling_info> get_thread_scheduling(pthread_t handle) noexcept;
-[[nodiscard]] KVIKIO_EXPORT std::optional<scheduling_info> get_current_thread_scheduling() noexcept;
+[[nodiscard]] std::optional<scheduling_info> get_thread_scheduling(pthread_t handle) noexcept;
+[[nodiscard]] std::optional<scheduling_info> get_current_thread_scheduling() noexcept;
 
 // ---------------------------------------------------------------------------
 // niceness (SCHED_OTHER weight)
@@ -146,10 +161,10 @@ struct scheduling_info {
 /// Only the current-thread overload is offered: @c setpriority() takes a
 /// thread id (obtained from @c gettid()), and there is no portable way to
 /// derive one from a @c pthread_t without asking the thread itself.
-[[nodiscard]] KVIKIO_EXPORT bool set_current_thread_niceness(int nice_value) noexcept;
+[[nodiscard]] bool set_current_thread_niceness(int nice_value) noexcept;
 
 /// Read the calling thread's nice value.  Returns @c std::nullopt on failure.
-[[nodiscard]] KVIKIO_EXPORT std::optional<int> get_current_thread_niceness() noexcept;
+[[nodiscard]] std::optional<int> get_current_thread_niceness() noexcept;
 
 // ---------------------------------------------------------------------------
 // identification
@@ -158,6 +173,6 @@ struct scheduling_info {
 /// The kernel's TID for the calling thread (@c gettid).  Useful as a stable
 /// key in logs and in per-thread telemetry, and as the "who" for the syscalls
 /// that address a thread by TID rather than @c pthread_t.
-[[nodiscard]] KVIKIO_EXPORT std::uint64_t current_thread_id() noexcept;
+[[nodiscard]] std::uint64_t current_thread_id() noexcept;
 
 }  // namespace kvikio::exec::thread_util

@@ -414,7 +414,7 @@ class curl_engine final : public engine, public object_listing {
       return std::make_shared<remote_object>(std::move(path), std::move(handle), size, "");
     }
     std::string etag;
-    auto curl = create_curl_handle();
+    CurlHandle curl{LibCurl::instance().get_handle()};
     endpoint.setopt(curl);
     curl.setopt(CURLOPT_NOBODY, 1L);
     curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
@@ -441,7 +441,7 @@ class curl_engine final : public engine, public object_listing {
     auto const end     = object.size();
     if (offset >= end || size == 0) { return 0; }
     auto const n = std::min(size, end - offset);
-    auto curl    = create_curl_handle();
+    CurlHandle curl{LibCurl::instance().get_handle()};
     object.endpoint().setopt(curl);
     object.endpoint().setup_range_request(curl, offset, n);
     detail::CallbackContext ctx{dst, n};
@@ -577,7 +577,7 @@ class curl_engine final : public engine, public object_listing {
     S3Endpoint endpoint{
       url, given(os.region), given(os.access_key), given(os.secret_key), given(os.session_token)};
     std::string body;
-    auto curl = create_curl_handle();
+    CurlHandle curl{LibCurl::instance().get_handle()};
     endpoint.setopt(curl);
     curl.setopt(CURLOPT_WRITEFUNCTION, &detail::callback_get_string_response);
     curl.setopt(CURLOPT_WRITEDATA, static_cast<void*>(&body));
@@ -694,10 +694,10 @@ class curl_engine final : public engine, public object_listing {
       if (op.size == 0) { continue; }
       auto transfer  = std::make_unique<detail::RemoteMultiTransfer>();
       transfer->curl = std::make_unique<CurlHandle>(LibCurl::instance().get_handle(),
-                                                    detail::fix_conda_file_path_hack(__FILE__),
-                                                    KVIKIO_STRINGIFY(__LINE__));
+                                                    /*use_shared_dns_cache=*/false);
       object.endpoint().setopt(*transfer->curl);
       object.endpoint().setup_range_request(*transfer->curl, op.offset, op.size);
+      transfer->file_offset  = op.offset;
       transfer->ctx.size     = op.size;
       transfer->retry_policy = retry_policy;
       if (op.host != nullptr) {
