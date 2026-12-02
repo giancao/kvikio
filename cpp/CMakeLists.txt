@@ -239,6 +239,7 @@ set(SOURCES
     "src/io/cufile_posix_engine.cpp"
     "src/io/detail/local_descriptor.cpp"
     "src/io/engine.cpp"
+    "src/io/local_read.cpp"
     "src/io/engine_registry.cpp"
     "src/io/object_identity.cpp"
     "src/io/rest/object_store_lister.cpp"
