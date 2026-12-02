@@ -240,6 +240,7 @@ set(SOURCES
     "src/io/detail/local_descriptor.cpp"
     "src/io/engine.cpp"
     "src/io/local_read.cpp"
+    "src/io/local_file_api.cpp"
     "src/io/engine_registry.cpp"
     "src/io/object_identity.cpp"
     "src/io/rest/object_store_lister.cpp"

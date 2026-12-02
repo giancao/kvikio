@@ -7,12 +7,21 @@
 
 namespace kvikio::io {
 namespace detail {
+template <class T>
+struct value_signature {
+  using type = stdexec::set_value_t(T);
+};
+template <>
+struct value_signature<void> {
+  using type = stdexec::set_value_t();
+};
+
 template <class T, class Start>
 class completion_sender {
  public:
   using sender_concept = stdexec::sender_tag;
   using completion_signatures =
-    stdexec::completion_signatures<stdexec::set_value_t(T),
+    stdexec::completion_signatures<typename value_signature<T>::type,
                                    stdexec::set_error_t(std::exception_ptr),
                                    stdexec::set_stopped_t()>;
 
@@ -27,7 +36,10 @@ class completion_sender {
     // connect leaves an eager read observable. Installing the terminal is a move.
     exec::invocable<void(exec::try_t<T>&&) &&> terminal{[this](exec::try_t<T>&& result) noexcept {
       if (result.has_value()) {
-        stdexec::set_value(std::move(receiver), std::move(result).value());
+        if constexpr (std::is_void_v<T>)
+          stdexec::set_value(std::move(receiver));
+        else
+          stdexec::set_value(std::move(receiver), std::move(result).value());
       } else {
         try {
           std::rethrow_exception(result.exception());
@@ -71,10 +83,14 @@ class read_stream {
   explicit read_stream(std::shared_ptr<detail::read_window> state) : _state(std::move(state)) {}
   read_stream(read_stream&&) noexcept = default;
   read_stream(read_stream const&)     = delete;
-  ~read_stream() { close(); }
-  void close() noexcept
+  ~read_stream()
   {
     if (_state) detail::close_window(_state);
+  }
+  stdexec::sender auto close() const noexcept
+  {
+    if (_state) detail::close_window(_state);
+    return detail::read_sender<void>([state = _state] { return detail::drained(state); });
   }
 
   /// A disengaged optional means natural end of input. Explicit close delivers stopped.

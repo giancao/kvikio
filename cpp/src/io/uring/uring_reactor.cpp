@@ -445,7 +445,11 @@ void pwrite_all(int fd, std::uint8_t const* source, std::size_t bytes, std::size
 
   std::vector<std::unique_ptr<uring_io_op>> result;
   auto make_write_op = [&](range physical, bool direct, io_op_kind kind) {
+    if (slice.direct_io == direct_io_policy::require && !direct)
+      throw std::system_error(std::make_error_code(std::errc::operation_not_supported),
+                              "strict direct write needs an aligned range and an O_DIRECT handle");
     auto op            = std::make_unique<uring_io_op>();
+    op->require_odirect = slice.direct_io == direct_io_policy::require;
     op->fd             = direct ? file.odirect_handle() : file.buffered_handle();
     op->file_size      = file.size();
     op->use_odirect    = direct;
@@ -469,7 +473,8 @@ void pwrite_all(int fd, std::uint8_t const* source, std::size_t bytes, std::size
     throw std::invalid_argument("uring_reactor: write slice needs exactly one source");
   }
 
-  bool const direct_fd   = detail::odirect_available(cfg.use_odirect, file.odirect_handle());
+  bool const direct_fd = slice.direct_io != direct_io_policy::buffered &&
+                         detail::odirect_available(cfg.use_odirect, file.odirect_handle());
   bool const can_stage   = block_size != 0;
   bool const direct_ok   = direct_fd && block_size % IO_BLOCK_SIZE == 0;
   auto const granule     = write_granule();
@@ -1350,7 +1355,9 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
 
         if (result < 0) {
           auto const errc = -result;
-          if (slot.op->use_odirect && detail::is_odirect_runtime_error(errc)) {
+          if (slot.op->require_odirect && detail::is_odirect_runtime_error(errc)) {
+            settle_slot_error(slot, std::error_code{errc, std::generic_category()});
+          } else if (slot.op->use_odirect && detail::is_odirect_runtime_error(errc)) {
             if (slot.used_fixed) slot.fixed_supported = false;
             if (!fallback_to_buffered(slot)) {
               settle_slot_error(slot, std::make_error_code(std::errc::bad_file_descriptor));
@@ -1359,7 +1366,7 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
             incomplete.push_back(index);
           } else if (slot.used_fixed && is_fixed_buffer_error(errc)) {
             slot.fixed_supported = false;
-            if (slot.op->use_odirect && !fallback_to_buffered(slot)) {
+            if (slot.op->use_odirect && !slot.op->require_odirect && !fallback_to_buffered(slot)) {
               settle_slot_error(slot, std::make_error_code(std::errc::bad_file_descriptor));
               continue;
             }
@@ -1408,6 +1415,10 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
           auto const remaining_range =
             range{io_range.offset + slot.bytes_read, io_range.size - slot.bytes_read};
           if (!detail::is_odirect_compatible(remaining_range, remaining_buffers)) {
+            if (slot.op->require_odirect) {
+              settle_slot_error(slot, std::make_error_code(std::errc::io_error));
+              continue;
+            }
             if (!fallback_to_buffered(slot)) {
               settle_slot_error(slot, std::make_error_code(std::errc::bad_file_descriptor));
               continue;

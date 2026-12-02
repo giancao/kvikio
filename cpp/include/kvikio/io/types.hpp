@@ -344,6 +344,9 @@ enum class io_priority : std::uint8_t { automatic, high, low };
   return requested == io_priority::automatic ? fallback : requested;
 }
 
+/// Filesystem data path for a local write. require forbids buffered retry.
+enum class direct_io_policy { automatic, buffered, prefer, require };
+
 /// What a prepared slice asks an engine to do.
 enum class io_op_kind : std::uint8_t { read, write, flush };
 
@@ -367,6 +370,7 @@ struct prepared_io_slice {
   /// A write slice carries exactly one source: a contiguous host buffer or a
   /// device buffer, which the engine only reads.
   io_op_kind kind{io_op_kind::read};
+  direct_io_policy direct_io{direct_io_policy::automatic};
 
   prepared_io_slice() noexcept = default;
   explicit prepared_io_slice(range r, host_buffer h) noexcept : rng(r), h_buffer(std::move(h)) {}
@@ -392,6 +396,7 @@ struct prepared_io_slice {
     result.on_complete = on_complete;
     result.priority    = priority;
     result.kind        = kind;
+    result.direct_io   = direct_io;
     return result;
   }
 

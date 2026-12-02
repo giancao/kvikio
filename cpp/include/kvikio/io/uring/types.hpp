@@ -45,6 +45,7 @@ struct uring_io_op {
   std::size_t file_size{0};
   std::size_t staging_blocks{0};
   bool use_odirect{false};
+  bool require_odirect{false};
   /// Host bytes of a staged host write, at @c request.io_rng.offset; null otherwise.
   std::uint8_t const* host_source{nullptr};
 
