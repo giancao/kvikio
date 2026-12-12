@@ -29,7 +29,7 @@ Create a KvikIO test.
 function(kvikio_add_test)
   cmake_parse_arguments(
     _KVIKIO # prefix
-    "" # optional
+    "NO_GPU" # options
     "NAME" # single value
     "SOURCES" # multi-value
     ${ARGN}
@@ -55,10 +55,14 @@ function(kvikio_add_test)
             CUDA::cudart_static $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
   )
 
+  set(_gpu_args "")
+  if(NOT _KVIKIO_NO_GPU)
+    set(_gpu_args GPUS 1)
+  endif()
+
   rapids_test_add(
     NAME ${_KVIKIO_NAME}
-    COMMAND ${_KVIKIO_NAME}
-    GPUS 1
+    COMMAND ${_KVIKIO_NAME} ${_gpu_args}
     INSTALL_COMPONENT_SET testing
   )
 endfunction()
@@ -166,6 +170,46 @@ kvikio_add_test(NAME CONCURRENT_REQUEST_LIMITER_TEST SOURCES test_concurrent_req
 kvikio_add_nsys_plugin_test(
   NAME NIC_MONITOR_TEST SOURCES test_nic_monitor.cpp PLUGIN_SOURCES nic/nic_monitor.cpp
 )
+
+#[=======================================================================[.rst:
+kvikio_add_io_whitebox_test
+---------------------------
+
+Create a test of the low-level I/O API that also includes KvikIO's internal headers (``cpp/src``),
+linking liburing when io_uring support is enabled.
+
+.. code-block:: cmake
+
+   kvikio_add_io_whitebox_test(NAME <name> SOURCES <sources>)
+#]=======================================================================]
+function(kvikio_add_io_whitebox_test)
+  cmake_parse_arguments(_KVIKIO "NO_GPU" "NAME" "SOURCES" ${ARGN})
+  set(_no_gpu_arg "")
+  if(_KVIKIO_NO_GPU)
+    set(_no_gpu_arg NO_GPU)
+  endif()
+  kvikio_add_test(NAME ${_KVIKIO_NAME} SOURCES ${_KVIKIO_SOURCES} ${_no_gpu_arg})
+  target_include_directories(${_KVIKIO_NAME} PRIVATE "${KvikIO_SOURCE_DIR}/src")
+  if(KvikIO_IO_URING_SUPPORT)
+    target_link_libraries(${_KVIKIO_NAME} PRIVATE PkgConfig::liburing)
+  endif()
+endfunction()
+
+if(_kvikio_build_experimental_io)
+  kvikio_add_io_whitebox_test(NAME IO_REQUEST_TEST NO_GPU SOURCES test_io_request.cpp)
+
+  if(KvikIO_IO_URING_SUPPORT)
+    kvikio_add_io_whitebox_test(
+      NAME IO_CONTEXT_TEST NO_GPU SOURCES test_io_context.cpp utils/child_process.cpp
+    )
+    kvikio_add_io_whitebox_test(NAME IO_URING_REACTOR_TEST NO_GPU SOURCES test_io_uring_reactor.cpp)
+    kvikio_add_io_whitebox_test(NAME IO_ALLOC_TEST NO_GPU SOURCES test_io_alloc.cpp)
+  else()
+    kvikio_add_test(
+      NAME IO_CONTEXT_WITHOUT_IO_URING_TEST NO_GPU SOURCES test_io_context_without_io_uring.cpp
+    )
+  endif()
+endif()
 
 if(KvikIO_REMOTE_SUPPORT)
   kvikio_add_test(NAME HTTP_RETRY_TEST SOURCES test_http_retry.cpp utils/env.cpp)
