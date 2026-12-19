@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -51,6 +53,63 @@ class RegisteredHostBuffer {
  private:
   std::byte* _ptr;
 };
+
+#if CUDA_VERSION >= 12080
+class MemcpyBatchAsyncCounterGuard {
+ public:
+  MemcpyBatchAsyncCounterGuard() : _original{kvikio::cudaAPI::instance().MemcpyBatchAsync}
+  {
+    if (!_original) { return; }
+    auto* const count    = &_calls;
+    auto* const original = &_original;
+#if CUDA_VERSION >= 13000
+    kvikio::cudaAPI::instance().MemcpyBatchAsync.set(
+      [count, original](CUdeviceptr* dsts,
+                        CUdeviceptr* srcs,
+                        std::size_t* sizes,
+                        std::size_t num_copies,
+                        CUmemcpyAttributes* attrs,
+                        std::size_t* attrs_idxs,
+                        std::size_t num_attrs,
+                        CUstream stream) -> CUresult {
+        count->fetch_add(1, std::memory_order_relaxed);
+        return (*original)(dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, stream);
+      });
+#else
+    kvikio::cudaAPI::instance().MemcpyBatchAsync.set(
+      [count, original](CUdeviceptr* dsts,
+                        CUdeviceptr* srcs,
+                        std::size_t* sizes,
+                        std::size_t num_copies,
+                        CUmemcpyAttributes* attrs,
+                        std::size_t* attrs_idxs,
+                        std::size_t num_attrs,
+                        std::size_t* fail_idx,
+                        CUstream stream) -> CUresult {
+        count->fetch_add(1, std::memory_order_relaxed);
+        return (*original)(
+          dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, fail_idx, stream);
+      });
+#endif
+  }
+
+  ~MemcpyBatchAsyncCounterGuard() { kvikio::cudaAPI::instance().MemcpyBatchAsync = _original; }
+
+  MemcpyBatchAsyncCounterGuard(MemcpyBatchAsyncCounterGuard const&)            = delete;
+  MemcpyBatchAsyncCounterGuard& operator=(MemcpyBatchAsyncCounterGuard const&) = delete;
+
+  [[nodiscard]] bool has_batch_api() const noexcept { return static_cast<bool>(_original); }
+  [[nodiscard]] std::size_t calls() const noexcept
+  {
+    return _calls.load(std::memory_order_relaxed);
+  }
+  void reset_calls() noexcept { _calls.store(0, std::memory_order_relaxed); }
+
+ private:
+  kvikio::detail::AnyCallable _original{};
+  std::atomic<std::size_t> _calls{0};
+};
+#endif
 }  // namespace
 
 class CudaMemcpyBatchAsyncTest : public testing::Test {
@@ -212,4 +271,146 @@ TEST_F(CudaMemcpyBatchAsyncTest, registered_host_to_device)
   sync();
 
   EXPECT_EQ(device_slice(0, buffer_size), host_slice(0, buffer_size));
+}
+
+TEST_F(CudaMemcpyBatchAsyncTest, new_driver_symbols_are_loaded)
+{
+  auto const& api = kvikio::cudaAPI::instance();
+  EXPECT_NE(api.Init, nullptr);
+  EXPECT_NE(api.StreamWaitEvent, nullptr);
+  EXPECT_NE(api.StreamQuery, nullptr);
+  EXPECT_NE(api.MemHostGetFlags, nullptr);
+  EXPECT_NE(api.CtxSetCurrent, nullptr);
+  EXPECT_NE(api.StreamGetCtx, nullptr);
+  EXPECT_NE(api.StreamIsCapturing, nullptr);
+
+  EXPECT_TRUE(kvikio::is_default_cuda_stream(nullptr));
+  EXPECT_TRUE(kvikio::is_default_cuda_stream(CU_STREAM_LEGACY));
+  EXPECT_TRUE(kvikio::is_default_cuda_stream(CU_STREAM_PER_THREAD));
+  EXPECT_FALSE(kvikio::is_default_cuda_stream(_stream));
+}
+
+TEST_F(CudaMemcpyBatchAsyncTest, noexcept_named_stream_single_multi_and_registered_host)
+{
+  std::array<CUdeviceptr, 4> dst_scratch{};
+  std::array<CUdeviceptr, 4> src_scratch{};
+
+  static_assert(noexcept(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+    {}, {}, {}, _stream, dst_scratch, src_scratch)));
+
+  // Empty and mismatched inputs.
+  EXPECT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              {}, {}, {}, _stream, dst_scratch, src_scratch),
+            CUDA_SUCCESS);
+  void* const one_dst[1]       = {_device.ptr};
+  void const* const one_src[1] = {_host};
+  std::size_t const two_sz[2]  = {64, 64};
+  EXPECT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              one_dst, one_src, two_sz, _stream, dst_scratch, src_scratch),
+            CUDA_ERROR_INVALID_VALUE);
+
+#if CUDA_VERSION >= 12080
+  MemcpyBatchAsyncCounterGuard counter;
+#endif
+
+  // Single entry on named stream.
+  std::size_t const full_sz[1] = {buffer_size};
+  KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+  KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+  ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              one_dst, one_src, full_sz, _stream, dst_scratch, src_scratch),
+            CUDA_SUCCESS);
+  sync();
+  EXPECT_EQ(device_slice(0, buffer_size), host_slice(0, buffer_size));
+#if CUDA_VERSION >= 12080
+  if (counter.has_batch_api()) { EXPECT_EQ(counter.calls(), 1U); }
+  counter.reset_calls();
+#endif
+
+  // Multi-entry on named stream.
+  auto* const dev_bytes        = static_cast<std::byte*>(_device.ptr);
+  auto const* const host_bytes = static_cast<std::byte const*>(_host);
+  KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+  KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+  std::array<void*, 3> const multi_dsts{dev_bytes + 0, dev_bytes + 512, dev_bytes + 1024};
+  std::array<void const*, 3> const multi_srcs{host_bytes + 0, host_bytes + 600, host_bytes + 2000};
+  std::array<std::size_t, 3> const multi_sizes{100, 250, 64};
+  ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              multi_dsts, multi_srcs, multi_sizes, _stream, dst_scratch, src_scratch),
+            CUDA_SUCCESS);
+  sync();
+  EXPECT_EQ(device_slice(0, 100), host_slice(0, 100));
+  EXPECT_EQ(device_slice(512, 250), host_slice(600, 250));
+  EXPECT_EQ(device_slice(1024, 64), host_slice(2000, 64));
+#if CUDA_VERSION >= 12080
+  if (counter.has_batch_api()) { EXPECT_EQ(counter.calls(), 1U); }
+  counter.reset_calls();
+#endif
+
+  // Insufficient scratch falls back cleanly to MemcpyAsync without using MemcpyBatchAsync.
+  KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+  KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+  ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              multi_dsts, multi_srcs, multi_sizes, _stream, {}, {}),
+            CUDA_SUCCESS);
+  sync();
+  EXPECT_EQ(device_slice(0, 100), host_slice(0, 100));
+  EXPECT_EQ(device_slice(512, 250), host_slice(600, 250));
+  EXPECT_EQ(device_slice(1024, 64), host_slice(2000, 64));
+#if CUDA_VERSION >= 12080
+  EXPECT_EQ(counter.calls(), 0U);
+#endif
+
+  // Registered host memory through scratch path.
+  RegisteredHostBuffer registered;
+  std::memcpy(registered.data(), _host, buffer_size);
+  KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+  KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+  void const* const reg_src[1] = {registered.data()};
+  ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+              one_dst, reg_src, full_sz, _stream, dst_scratch, src_scratch),
+            CUDA_SUCCESS);
+  sync();
+  EXPECT_EQ(device_slice(0, buffer_size), host_slice(0, buffer_size));
+}
+
+TEST_F(CudaMemcpyBatchAsyncTest, default_streams_bypass_memcpy_batch_async)
+{
+  auto* const dev_bytes        = static_cast<std::byte*>(_device.ptr);
+  auto const* const host_bytes = static_cast<std::byte const*>(_host);
+  std::array<void*, 2> const dsts{dev_bytes + 0, dev_bytes + 1024};
+  std::array<void const*, 2> const srcs{host_bytes + 64, host_bytes + 2048};
+  std::array<CUdeviceptr, 2> const dev_dsts{device_at(0), device_at(1024)};
+  std::array<CUdeviceptr, 2> const dev_srcs{host_at(64), host_at(2048)};
+  std::array<std::size_t, 2> const sizes{256, 128};
+  std::array<CUdeviceptr, 2> dst_scratch{};
+  std::array<CUdeviceptr, 2> src_scratch{};
+
+#if CUDA_VERSION >= 12080
+  MemcpyBatchAsyncCounterGuard counter;
+#endif
+
+  for (CUstream const default_stream :
+       {static_cast<CUstream>(nullptr), CU_STREAM_LEGACY, CU_STREAM_PER_THREAD}) {
+    KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+    KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+    ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async(dev_dsts, dev_srcs, sizes, default_stream),
+              CUDA_SUCCESS);
+    KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+    EXPECT_EQ(device_slice(0, 256), host_slice(64, 256));
+    EXPECT_EQ(device_slice(1024, 128), host_slice(2048, 128));
+
+    KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+    KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+    ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+                dsts, srcs, sizes, default_stream, dst_scratch, src_scratch),
+              CUDA_SUCCESS);
+    KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+    EXPECT_EQ(device_slice(0, 256), host_slice(64, 256));
+    EXPECT_EQ(device_slice(1024, 128), host_slice(2048, 128));
+  }
+
+#if CUDA_VERSION >= 12080
+  EXPECT_EQ(counter.calls(), 0U);
+#endif
 }
