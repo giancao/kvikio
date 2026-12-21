@@ -40,22 +40,34 @@ void mix_u64(std::uint64_t& hash, std::uint64_t value) noexcept
 }
 #endif
 
-[[nodiscard]] int resolve_device_id_from_pointer(void* device_buffer)
+[[nodiscard]] int resolve_device_id_from_pointer(void* device_buffer, CUstream stream)
 {
   auto& cuda = kvikio::cudaAPI::instance();
   if (auto const rc = cuda.Init(0); rc != CUDA_SUCCESS) {
     throw CudaError(rc, "cuInit failed while resolving device_id");
   }
+
+  // Try `cuPointerGetAttribute` directly first: modern CUDA drivers resolve `DEVICE_ORDINAL`
+  // without an active thread context, avoiding touching GPU 0 on GPU-N-only processes and the
+  // ~200 ms primary-context retain/release cost.
+  int ordinal  = -1;
+  auto attr_rc = cuda.PointerGetAttribute(
+    &ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, reinterpret_cast<CUdeviceptr>(device_buffer));
+  if (attr_rc == CUDA_SUCCESS && ordinal >= 0) { return ordinal; }
+
   CUcontext current_ctx{nullptr};
   if (auto const rc = cuda.CtxGetCurrent(&current_ctx); rc != CUDA_SUCCESS) {
     throw CudaError(rc, "cuCtxGetCurrent failed while resolving device_id");
   }
 
-  // `cuPointerGetAttribute` requires an active CUDA context on the calling thread. When `start()`
-  // is invoked on a thread without one, temporarily push device 0's primary context and restore
-  // `nullptr` on exit so the caller's thread context state is preserved.
-  std::optional<ScopedCudaContextPush> temp_ctx{};
-  if (current_ctx == nullptr) {
+  auto push_fallback_ctx = [&](std::optional<ScopedCudaContextPush>& temp_ctx) {
+    if (stream != nullptr && !is_default_cuda_stream(stream) && cuda.StreamGetCtx != nullptr) {
+      CUcontext stream_ctx{nullptr};
+      if (cuda.StreamGetCtx(stream, &stream_ctx) == CUDA_SUCCESS && stream_ctx != nullptr) {
+        temp_ctx.emplace(cuda, stream_ctx, "while resolving device_id");
+        return;
+      }
+    }
     CUdevice temp_device{0};
     if (auto const rc = cuda.DeviceGet(&temp_device, 0); rc != CUDA_SUCCESS) {
       throw CudaError(rc, "cuDeviceGet failed while resolving device_id");
@@ -67,24 +79,33 @@ void mix_u64(std::uint64_t& hash, std::uint64_t value) noexcept
     }
     temp_ctx.emplace(
       cuda, primary_ctx, "while resolving device_id", /*release_primary=*/true, temp_device);
-  }
+  };
 
-  int ordinal        = -1;
-  auto const attr_rc = cuda.PointerGetAttribute(
-    &ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, reinterpret_cast<CUdeviceptr>(device_buffer));
-  if (attr_rc == CUDA_SUCCESS && ordinal >= 0) {
-    if (temp_ctx.has_value()) { temp_ctx->restore(); }
-    return ordinal;
+  std::optional<ScopedCudaContextPush> temp_ctx{};
+  if (attr_rc == CUDA_ERROR_INVALID_CONTEXT && current_ctx == nullptr) {
+    push_fallback_ctx(temp_ctx);
+    attr_rc = cuda.PointerGetAttribute(
+      &ordinal, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, reinterpret_cast<CUdeviceptr>(device_buffer));
+    if (attr_rc == CUDA_SUCCESS && ordinal >= 0) {
+      temp_ctx->restore();
+      return ordinal;
+    }
   }
   if (attr_rc != CUDA_SUCCESS && attr_rc != CUDA_ERROR_INVALID_VALUE) {
     throw CudaError(attr_rc, "cuPointerGetAttribute(DEVICE_ORDINAL) failed");
   }
 
-  // Fallback when pointer has no fixed device ordinal (e.g. managed memory): use the `start()`
-  // thread's original active CUDA context's device, or device 0 when no context was active.
+  // Fallback when pointer has no fixed device ordinal (e.g. managed memory): use the calling
+  // thread's active context device, then a named stream's context device, else device 0.
   if (current_ctx == nullptr) {
-    if (temp_ctx.has_value()) { temp_ctx->restore(); }
-    return 0;
+    if (!temp_ctx.has_value() && stream != nullptr && !is_default_cuda_stream(stream) &&
+        cuda.StreamGetCtx != nullptr) {
+      CUcontext stream_ctx{nullptr};
+      if (cuda.StreamGetCtx(stream, &stream_ctx) == CUDA_SUCCESS && stream_ctx != nullptr) {
+        temp_ctx.emplace(cuda, stream_ctx, "while resolving device_id");
+      }
+    }
+    if (!temp_ctx.has_value()) { return 0; }
   }
   CUdevice active_device{0};
   if (auto const rc = cuda.CtxGetDevice(&active_device); rc != CUDA_SUCCESS) {
@@ -94,41 +115,14 @@ void mix_u64(std::uint64_t& hash, std::uint64_t value) noexcept
   return static_cast<int>(active_device);
 }
 
-[[nodiscard]] int resolve_device_id_from_slices(std::span<ReadSlice const> slices)
+[[nodiscard]] int resolve_device_id_from_slices(std::span<ReadSlice const> slices, CUstream stream)
 {
   for (auto const& slice : slices) {
     if (slice.range.size != 0 && slice.device_buffer != nullptr) {
-      return resolve_device_id_from_pointer(slice.device_buffer);
+      return resolve_device_id_from_pointer(slice.device_buffer, stream);
     }
   }
   return 0;
-}
-
-/// Capture the calling (`Operation::start()`) thread's active CUDA context when targeting
-/// `nullptr` / `CU_STREAM_LEGACY` on @p device_id (P0-7). Returns `nullptr` when the calling
-/// thread has no active context, CUDA is not yet initialized, or the active context belongs to a
-/// different device (so the worker falls back to @p device_id's primary context).
-[[nodiscard]] CUcontext resolve_caller_legacy_context(int device_id)
-{
-  if (device_id < 0 || !kvikio::is_cuda_available()) { return nullptr; }
-  auto& cuda = kvikio::cudaAPI::instance();
-  CUcontext cur{nullptr};
-  auto const cur_rc = cuda.CtxGetCurrent(&cur);
-  if (cur_rc != CUDA_SUCCESS) {
-    if (cur_rc == CUDA_ERROR_NOT_INITIALIZED) { return nullptr; }
-    throw CudaError(cur_rc, "cuCtxGetCurrent failed while resolving legacy stream context");
-  }
-  if (cur == nullptr) { return nullptr; }
-
-  CUdevice cur_dev{0};
-  if (auto const rc = cuda.CtxGetDevice(&cur_dev); rc != CUDA_SUCCESS) {
-    throw CudaError(rc, "cuCtxGetDevice failed while resolving legacy stream context");
-  }
-  CUdevice target_dev{0};
-  if (auto const rc = cuda.DeviceGet(&target_dev, device_id); rc != CUDA_SUCCESS) {
-    throw CudaError(rc, "cuDeviceGet failed while resolving legacy stream context");
-  }
-  return cur_dev == target_dev ? cur : nullptr;
 }
 
 }  // namespace
@@ -279,6 +273,12 @@ BytesRequestDesc prepare_read_desc(Transport& transport,
     if (device_id < -1) {
       throw_invalid("ReadOptions::device_id must be -1 or a non-negative GPU ordinal");
     }
+    if (stream == CU_STREAM_PER_THREAD) {
+      throw std::system_error(
+        ENOTSUP,
+        std::generic_category(),
+        "kvikio: CU_STREAM_PER_THREAD is not supported for device reads; pass a named CUstream");
+    }
     if (!transport.supports_device_reads(device_id)) {
       throw std::system_error(
         ENOTSUP,
@@ -365,17 +365,6 @@ ReadOp::ReadOp(BytesRequestDesc&& desc, bool heap_allocated) noexcept
   reset_core(desc.total_bytes, 0);
 }
 
-ReadOp::~ReadOp() { release_borrowed_stream(); }
-
-void ReadOp::release_borrowed_stream() noexcept
-{
-  if (std::exchange(_borrowed_stream, false) && _transport != nullptr) {
-    CUstream const borrowed = request_stream();
-    set_request_stream(nullptr);
-    _transport->release_per_thread_stream(request_device_id(), borrowed);
-  }
-}
-
 InlineOp* ReadOp::emplace_into(BytesRequestDesc&& desc,
                                void* storage,
                                std::size_t storage_size) noexcept
@@ -459,7 +448,6 @@ void ReadOp::start_bytes(Waiter<std::size_t>& waiter) noexcept
   try {
     int resolved_device_id       = request_device_id();
     CUstream resolved_stream     = request_stream();
-    bool borrowed_stream         = false;
     auto const req_slices        = slices();
     bool has_device_target       = false;
     std::size_t non_empty_slices = 0;
@@ -471,7 +459,7 @@ void ReadOp::start_bytes(Waiter<std::size_t>& waiter) noexcept
     }
     if (has_device_target) {
       if (resolved_device_id < 0) {
-        resolved_device_id = resolve_device_id_from_slices(req_slices);
+        resolved_device_id = resolve_device_id_from_slices(req_slices, resolved_stream);
       }
       if (!_transport->supports_device_reads(resolved_device_id)) {
         throw std::system_error(
@@ -479,25 +467,10 @@ void ReadOp::start_bytes(Waiter<std::size_t>& waiter) noexcept
           std::generic_category(),
           "kvikio: target GPU has no staged read reactors configured for device reads");
       }
-      CUcontext resolved_legacy_ctx{nullptr};
-      if (resolved_stream == nullptr || resolved_stream == CU_STREAM_LEGACY) {
-        resolved_stream     = CU_STREAM_LEGACY;
-        resolved_legacy_ctx = resolve_caller_legacy_context(resolved_device_id);
-      } else if (resolved_stream == CU_STREAM_PER_THREAD) {
-        resolved_stream = _transport->acquire_per_thread_stream(resolved_device_id);
-        borrowed_stream = (resolved_stream != nullptr && resolved_stream != CU_STREAM_PER_THREAD);
-      }
-      // Publish resolved fields before `submit()` so `resolved()` can return any borrowed stream
-      // safely even if a worker finishes before `submit()` returns.
+      if (resolved_stream == nullptr) { resolved_stream = CU_STREAM_LEGACY; }
       set_request_device_id(resolved_device_id);
-      if (resolved_legacy_ctx != nullptr) {
-        set_request_legacy_stream(resolved_legacy_ctx);
-      } else {
-        set_request_stream(resolved_stream);
-      }
-      _borrowed_stream = borrowed_stream;
+      set_request_stream(resolved_stream);
       if (!should_continue()) {
-        release_borrowed_stream();
         waiter.result = Outcome::STOPPED;
         waiter.notify(&waiter);
         return;
@@ -517,7 +490,6 @@ void ReadOp::start_bytes(Waiter<std::size_t>& waiter) noexcept
   } catch (...) {
     // Nothing was enqueued (Transport::submit throws only before queueing any node). Keep
     // `SubmitGuard` held across `notify()` so a concurrent `request_stop()` sees a live transport.
-    release_borrowed_stream();
     waiter.result = Outcome::ERROR;
     waiter.error  = std::current_exception();
     waiter.notify(&waiter);
@@ -569,7 +541,6 @@ void ReadOp::resolved(std::exception_ptr error, bool stopped) noexcept
   assert((!_verify_borrowed || hash_read_slices(slices()) == _debug_hash) &&
          "borrowed ReadSlice or HostChunk descriptors were modified before completion");
 #endif
-  release_borrowed_stream();
   auto* const waiter = _waiter;
   assert(waiter != nullptr);
   if (stopped) {

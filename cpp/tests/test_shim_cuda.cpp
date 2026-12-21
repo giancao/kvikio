@@ -277,7 +277,6 @@ TEST_F(CudaMemcpyBatchAsyncTest, new_driver_symbols_are_loaded)
 {
   auto const& api = kvikio::cudaAPI::instance();
   EXPECT_NE(api.Init, nullptr);
-  EXPECT_NE(api.StreamWaitEvent, nullptr);
   EXPECT_NE(api.StreamQuery, nullptr);
   EXPECT_NE(api.MemHostGetFlags, nullptr);
   EXPECT_NE(api.CtxSetCurrent, nullptr);

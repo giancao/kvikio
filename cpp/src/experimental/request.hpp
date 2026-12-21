@@ -103,60 +103,28 @@ class RequestCore {
   [[nodiscard]] ObjectImpl const* request_object() const noexcept { return _request_object; }
   [[nodiscard]] SliceObserver* request_observer() const noexcept { return _request_observer; }
   [[nodiscard]] ReadSlice const* request_slices() const noexcept { return _request_slices; }
-  [[nodiscard]] CUstream request_stream() const noexcept
-  {
-    return (_request_flags & legacy_ctx_bit) != 0U ? CU_STREAM_LEGACY
-                                                   : _request_stream_or_ctx.stream;
-  }
-  [[nodiscard]] CUcontext request_legacy_ctx() const noexcept
-  {
-    return (_request_flags & legacy_ctx_bit) != 0U ? _request_stream_or_ctx.legacy_ctx : nullptr;
-  }
+  [[nodiscard]] CUstream request_stream() const noexcept { return _request_stream; }
   [[nodiscard]] int request_device_id() const noexcept { return _request_device_id; }
-  [[nodiscard]] IoPriority request_priority() const noexcept
-  {
-    return static_cast<IoPriority>(_request_flags & priority_mask);
-  }
+  [[nodiscard]] IoPriority request_priority() const noexcept { return _request_priority; }
 
   /// Publish request-wide immutable metadata shared by all fan-out `RequestNode`s before enqueue.
   void set_request_context(ObjectImpl const* req_object,
                            SliceObserver* req_observer,
                            ReadSlice const* req_slices,
                            IoPriority req_priority,
-                           int req_device_id        = -1,
-                           CUstream req_stream      = nullptr,
-                           CUcontext req_legacy_ctx = nullptr) noexcept
+                           int req_device_id   = -1,
+                           CUstream req_stream = nullptr) noexcept
   {
     _request_object    = req_object;
     _request_observer  = req_observer;
     _request_slices    = req_slices;
+    _request_stream    = req_stream;
     _request_device_id = req_device_id;
-    auto const prio    = static_cast<std::uint8_t>(req_priority) & priority_mask;
-    if (req_legacy_ctx != nullptr) {
-      assert(req_stream == nullptr || req_stream == CU_STREAM_LEGACY);
-      _request_stream_or_ctx.legacy_ctx = req_legacy_ctx;
-      _request_flags                    = static_cast<std::uint8_t>(prio | legacy_ctx_bit);
-    } else {
-      _request_stream_or_ctx.stream = req_stream;
-      _request_flags                = prio;
-    }
+    _request_priority  = req_priority;
   }
 
   void set_request_device_id(int req_device_id) noexcept { _request_device_id = req_device_id; }
-  void set_request_stream(CUstream req_stream) noexcept
-  {
-    _request_stream_or_ctx.stream = req_stream;
-    _request_flags                = static_cast<std::uint8_t>(_request_flags & priority_mask);
-  }
-  void set_request_legacy_stream(CUcontext req_legacy_ctx) noexcept
-  {
-    if (req_legacy_ctx != nullptr) {
-      _request_stream_or_ctx.legacy_ctx = req_legacy_ctx;
-      _request_flags = static_cast<std::uint8_t>(_request_flags | legacy_ctx_bit);
-    } else {
-      set_request_stream(CU_STREAM_LEGACY);
-    }
-  }
+  void set_request_stream(CUstream req_stream) noexcept { _request_stream = req_stream; }
 
   [[nodiscard]] std::size_t tasks_remaining() const noexcept
   {
@@ -262,13 +230,6 @@ class RequestCore {
   static constexpr std::uint8_t error_level_none   = 0;
   static constexpr std::uint8_t error_level_normal = 1;
   static constexpr std::uint8_t error_level_fatal  = 2;
-  static constexpr std::uint8_t priority_mask      = 0x7FU;
-  static constexpr std::uint8_t legacy_ctx_bit     = 0x80U;
-
-  union StreamOrLegacyCtx {
-    CUstream stream{nullptr};
-    CUcontext legacy_ctx;
-  };
 
   [[nodiscard]] static bool is_cancellation(ErrorType const& error) noexcept
   {
@@ -300,12 +261,12 @@ class RequestCore {
   ObjectImpl const* _request_object{nullptr};
   SliceObserver* _request_observer{nullptr};
   ReadSlice const* _request_slices{nullptr};
-  StreamOrLegacyCtx _request_stream_or_ctx{};
+  CUstream _request_stream{nullptr};
   int _request_device_id{-1};
   std::atomic<bool> _stopped{false};
   std::atomic<std::uint8_t> _error_level{error_level_none};
   std::atomic_flag _error_lock = ATOMIC_FLAG_INIT;
-  std::uint8_t _request_flags{static_cast<std::uint8_t>(IoPriority::HIGH)};
+  IoPriority _request_priority{IoPriority::HIGH};
 };
 
 /**
@@ -339,21 +300,15 @@ struct RequestNode {
             std::size_t total_bytes,
             std::size_t non_empty_count,
             IoPriority req_priority,
-            int req_device_id        = -1,
-            CUstream req_stream      = nullptr,
-            CUcontext req_legacy_ctx = nullptr) noexcept
+            int req_device_id   = -1,
+            CUstream req_stream = nullptr) noexcept
   {
     assert(begin < end);
     assert(req_slices[begin].range.size != 0 && req_slices[end - 1].range.size != 0);
     assert(total_bytes != 0 && non_empty_count != 0);
     (void)non_empty_count;
-    req_owner.set_request_context(&req_object,
-                                  req_observer,
-                                  req_slices,
-                                  req_priority,
-                                  req_device_id,
-                                  req_stream,
-                                  req_legacy_ctx);
+    req_owner.set_request_context(
+      &req_object, req_observer, req_slices, req_priority, req_device_id, req_stream);
     owner                 = &req_owner;
     next                  = nullptr;
     slice_index           = begin;
@@ -370,7 +325,6 @@ struct RequestNode {
   [[nodiscard]] SliceObserver* observer() const noexcept { return owner->request_observer(); }
   [[nodiscard]] ReadSlice const* slices() const noexcept { return owner->request_slices(); }
   [[nodiscard]] CUstream stream() const noexcept { return owner->request_stream(); }
-  [[nodiscard]] CUcontext legacy_ctx() const noexcept { return owner->request_legacy_ctx(); }
   [[nodiscard]] int device_id() const noexcept { return owner->request_device_id(); }
   [[nodiscard]] IoPriority priority() const noexcept { return owner->request_priority(); }
 

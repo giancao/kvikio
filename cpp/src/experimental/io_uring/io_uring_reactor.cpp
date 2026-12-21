@@ -77,6 +77,15 @@ static_assert(max_events_per_bucket == default_num_slots,
   }
 }
 
+[[nodiscard]] std::exception_ptr make_invalid_arg_error(char const* what) noexcept
+{
+  try {
+    return std::make_exception_ptr(std::invalid_argument(what));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
 /// Merge @p incoming_rc into @p dst_rc using the two-tier reporting rule (F11): preserve the first
 /// error within the same tier, and upgrade an ordinary-tier error only when @p incoming_rc is in
 /// the top device-health reporting tier (`is_fatal_report_cuda_error`).
@@ -569,9 +578,9 @@ class IoUringReactor::Worker {
     CUevent const ev = std::exchange(slot.gpu.copy_event, nullptr);
     if (driver_dead) { return; }
     if (destroy_event || slot.gpu.copy_event_owned) {
-      if (slot.gpu.copy_ctx != nullptr && _cuda_ctx_cache.bound_ctx() != slot.gpu.copy_ctx) {
-        auto const bind_res = _cuda_ctx_cache.bind_context(
-          slot.gpu.copy_ctx, slot.gpu.copy_device_id, slot.gpu.copy_ctx_is_primary);
+      if (slot.gpu.copy_ctx != nullptr) {
+        auto const bind_res =
+          _cuda_ctx_cache.bind_context(slot.gpu.copy_ctx, slot.gpu.copy_device_id);
         if (bind_res.rc != CUDA_SUCCESS) { return; }
       }
       try {
@@ -589,16 +598,6 @@ class IoUringReactor::Worker {
                             CUresult* out_detach_rc = nullptr) noexcept
   {
     if (out_detach_rc != nullptr) { *out_detach_rc = CUDA_SUCCESS; }
-    if (!slot.gpu.copy_ctx_is_primary) {
-      CUcontext const ctx = std::exchange(slot.gpu.copy_ctx, nullptr);
-      if (driver_dead) {
-        _cuda_ctx_cache.reset_bound_tracking();
-      } else if (ctx != nullptr) {
-        CUresult const detach_rc = _cuda_ctx_cache.detach_non_primary(ctx);
-        if (out_detach_rc != nullptr) { *out_detach_rc = detach_rc; }
-      }
-      return;
-    }
     if (slot.gpu.owns_primary_ctx) {
       slot.gpu.owns_primary_ctx = false;
       CUcontext const ctx       = std::exchange(slot.gpu.copy_ctx, nullptr);
@@ -607,12 +606,6 @@ class IoUringReactor::Worker {
         if (out_detach_rc != nullptr) { *out_detach_rc = detach_rc; }
       }
     }
-  }
-
-  void record_deferred_detach_error(IoSlot& slot, CUresult detach_rc) noexcept
-  {
-    char const* op = "cuCtxSetCurrent";
-    merge_slot_error(slot.gpu.deferred_detach_error, op, detach_rc, "cuCtxSetCurrent");
   }
 
   void suppress_slot_device(IoSlot& slot) noexcept
@@ -658,49 +651,15 @@ class IoUringReactor::Worker {
     }
 
     if (slice.host_chunks.empty()) {
-      bool host_ready = (slot.gpu.logical_range.size == slice.range.size);
-      if (!host_ready) {
-        if (slice.device_buffer != nullptr) {
-          host_ready = slot.node != nullptr ? slot.node->device_tracker.record_split_host_bytes(
-                                                slice_index,
-                                                contiguous_host_chunk_key,
-                                                slice.range.size,
-                                                slot.gpu.logical_range.size,
-                                                &_slice_device_pool)
-                                            : (slot.gpu.logical_range.size >= slice.range.size);
-        } else {
-          slot.op.observer->on_slice_progress(slice_index, slice, slot.gpu.logical_range, {}, true);
-          _cuda_ctx_cache.mark_user_callback_ran();
-        }
-      }
-      _ready_scratch.clear();
-      if (host_ready) {
-        _ready_scratch.push_back(
-          ReadyChunk{slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer});
-      }
-      if (notify_device) { _ready_scratch.push_back(make_device_ready_chunk(slice_index, slice)); }
-      if (!_ready_scratch.empty()) {
-        slot.op.observer->on_ready_batch(_ready_scratch);
+      bool const whole_slice = (slot.gpu.logical_range.size == slice.range.size);
+      if (!whole_slice) {
+        slot.op.observer->on_slice_progress(slice_index, slice, slot.gpu.logical_range, {}, true);
         _cuda_ctx_cache.mark_user_callback_ran();
       }
-      return;
-    }
-
-    if (slot.gpu.staged_subchunk) {
-      auto const chunk_idx = slot.op.chunks.begin;
-      auto const& chunk    = slice.host_chunks[chunk_idx];
-      bool const chunk_ready =
-        slot.node != nullptr
-          ? slot.node->device_tracker.record_split_host_bytes(slice_index,
-                                                              chunk_idx,
-                                                              chunk.range.size,
-                                                              slot.gpu.logical_range.size,
-                                                              &_slice_device_pool)
-          : (slot.gpu.logical_range.size >= chunk.range.size);
       _ready_scratch.clear();
-      if (chunk_ready) {
+      if (whole_slice) {
         _ready_scratch.push_back(
-          ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data});
+          ReadyChunk{slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer});
       }
       if (notify_device) { _ready_scratch.push_back(make_device_ready_chunk(slice_index, slice)); }
       if (!_ready_scratch.empty()) {
@@ -734,39 +693,9 @@ class IoUringReactor::Worker {
   {
     if (slot.state == SlotState::IDLE) { return; }
     if (slot.gpu.needs_h2d) { suppress_slot_device(slot); }
-    if (slot.gpu.has_host_target && slot.op.slice != nullptr) {
-      auto const& slice = *slot.op.slice;
-      if (slice.host_chunks.empty() && slice.device_buffer != nullptr) {
-        if (slot.node != nullptr && slot.op.observer != nullptr) {
-          slot.node->device_tracker.suppress_split_host(slot.op.slice_index,
-                                                        contiguous_host_chunk_key,
-                                                        slice.range.size,
-                                                        slot.gpu.logical_range.size,
-                                                        &_slice_device_pool);
-        }
-      } else if (slot.gpu.staged_subchunk) {
-        if (slot.node != nullptr && slot.op.observer != nullptr) {
-          auto const chunk_idx = slot.op.chunks.begin;
-          auto const& chunk    = slice.host_chunks[chunk_idx];
-          slot.node->device_tracker.suppress_split_host(slot.op.slice_index,
-                                                        chunk_idx,
-                                                        chunk.range.size,
-                                                        slot.gpu.logical_range.size,
-                                                        &_slice_device_pool);
-        }
-      } else if (slot.gpu.staged_dual_target) {
-        auto const head_pad = slot.gpu.logical_range.offset - slot.op.io_range.offset;
-        auto const avail_logical =
-          slot.bytes_read > head_pad
-            ? std::min(slot.gpu.logical_range.size, slot.bytes_read - head_pad)
-            : std::size_t{0};
-        if (publish_filled_host && avail_logical > 0) {
-          copy_staged_to_host(slot.op, slot.gpu, avail_logical);
-          slot.op.publish_filled_chunks(avail_logical);
-        }
-      } else if (slot.gpu.needs_h2d && publish_filled_host && slot.bytes_read > 0) {
-        slot.op.publish_filled_chunks(slot.bytes_read);
-      }
+    if (slot.gpu.has_host_target && slot.gpu.needs_h2d && publish_filled_host &&
+        slot.bytes_read > 0) {
+      slot.op.publish_filled_chunks(slot.bytes_read);
     }
     release_copy_event(slot);
     release_slot_context(slot, /*driver_dead=*/false);
@@ -809,7 +738,6 @@ class IoUringReactor::Worker {
 
   /// Complete a pure-device or dual-target slot with a CUDA error once GPU is confirmed done
   /// accessing staging / caller host buffers (or the target CUDA context / driver is dead).
-  /// Reports fatal priority strictly via `is_fatal_report_cuda_error(final_rc)` (F11).
   void finish_device_copy_error(IoSlot& slot,
                                 CUresult rc,
                                 char const* context,
@@ -818,7 +746,7 @@ class IoUringReactor::Worker {
     suppress_slot_device(slot);
     bool const driver_dead = is_driver_dead_cuda_error(rc);
     bool const destroy_event =
-      target_context_dead || is_context_dead_cuda_error(rc) || rc == CUDA_ERROR_INVALID_CONTEXT;
+      target_context_dead || is_fatal_cuda_error(rc) || rc == CUDA_ERROR_INVALID_CONTEXT;
     release_copy_event(slot, destroy_event, driver_dead);
 
     CUresult detach_rc = CUDA_SUCCESS;
@@ -839,24 +767,26 @@ class IoUringReactor::Worker {
     _may_expand = true;
   }
 
-  /// End a single pending non-primary CUDA operation scope (F02/O2): detach once before returning
-  /// to the event loop; returns true iff driver death terminated the slot immediately.
-  [[nodiscard]] bool finish_pending_copy_poll(IoSlot& slot) noexcept
+  /// Complete a dual-target slot rejected before H2D launch (e.g. unpinned caller host buffer).
+  void finish_device_copy_invalid_arg(IoSlot& slot, char const* msg) noexcept
   {
-    if (!slot.gpu.copy_ctx_is_primary && slot.gpu.copy_ctx != nullptr) {
-      auto const detach_rc = _cuda_ctx_cache.detach_non_primary(slot.gpu.copy_ctx);
-      if (is_driver_dead_cuda_error(detach_rc)) {
-        settle_copy_slot_dead(slot, detach_rc, "cuCtxSetCurrent", /*driver_dead=*/true);
-        return true;
-      }
-      record_deferred_detach_error(slot, detach_rc);
+    suppress_slot_device(slot);
+    release_copy_event(slot);
+    release_slot_context(slot, /*driver_dead=*/false);
+    release_staging_blocks(slot);
+    if (slot.gpu.has_host_target) {
+      emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
     }
-    return false;
+    auto* const req_node = std::exchange(slot.node, nullptr);
+    release_node_worker_credit(req_node);
+    slot.op.finish_error(make_invalid_arg_error(msg));
+    _cuda_ctx_cache.mark_user_callback_ran();
+    release_slot(slot);
+    _may_expand = true;
   }
 
   /// Settle a `COPYING` slot whose DMA has confirmed completion (`EventQuery == SUCCESS` or
-  /// `StreamQuery == SUCCESS`), enforcing exact cleanup order (`DMA stopped -> destroy/return event
-  /// -> detach / release uncached primary -> merge errors -> callbacks`).
+  /// `StreamQuery == SUCCESS`).
   void settle_copy_slot_done(IoSlot& slot, bool destroy_event) noexcept
   {
     release_copy_event(slot, destroy_event);
@@ -864,10 +794,8 @@ class IoUringReactor::Worker {
     CUresult detach_rc = CUDA_SUCCESS;
     release_slot_context(slot, /*driver_dead=*/false, &detach_rc);
 
-    CUresult final_rc    = CUDA_SUCCESS;
-    char const* final_op = nullptr;
-    merge_slot_error(final_rc, final_op, slot.gpu.copy_error, slot.gpu.copy_error_op);
-    merge_slot_error(final_rc, final_op, slot.gpu.deferred_detach_error, "cuCtxSetCurrent");
+    CUresult final_rc    = slot.gpu.copy_error;
+    char const* final_op = slot.gpu.copy_error_op;
     merge_slot_error(final_rc, final_op, detach_rc, "cuCtxSetCurrent");
 
     if (final_rc == CUDA_SUCCESS) {
@@ -877,8 +805,7 @@ class IoUringReactor::Worker {
     }
   }
 
-  /// Settle a `COPYING` slot whose DMA stop was confirmed by context/driver death while preserving
-  /// any previously recorded top-tier op/detach error over an ordinary-tier stop proof (F11).
+  /// Settle a `COPYING` slot whose DMA stop was confirmed by context/driver death.
   void settle_copy_slot_dead(IoSlot& slot,
                              CUresult stop_rc,
                              char const* stop_op,
@@ -886,17 +813,9 @@ class IoUringReactor::Worker {
   {
     release_copy_event(slot, /*destroy_event=*/true, driver_dead);
 
-    CUresult saved_rc    = CUDA_SUCCESS;
-    char const* saved_op = nullptr;
-    merge_slot_error(saved_rc, saved_op, slot.gpu.copy_error, slot.gpu.copy_error_op);
-    merge_slot_error(saved_rc, saved_op, slot.gpu.deferred_detach_error, "cuCtxSetCurrent");
-
-    CUresult final_rc    = stop_rc;
-    char const* final_op = stop_op;
-    if (saved_rc != CUDA_SUCCESS && is_fatal_report_cuda_error(saved_rc)) {
-      final_rc = saved_rc;
-      final_op = saved_op;
-    }
+    CUresult final_rc    = slot.gpu.copy_error;
+    char const* final_op = slot.gpu.copy_error_op;
+    merge_slot_error(final_rc, final_op, stop_rc, stop_op);
 
     CUresult detach_rc = CUDA_SUCCESS;
     release_slot_context(slot, driver_dead, &detach_rc);
@@ -932,70 +851,61 @@ class IoUringReactor::Worker {
       return;
     }
 
-    // Pre-launch: resolve stream context and bind exact execution context (zero DMA launched yet).
-    bool const named_stream = !kvikio::is_default_cuda_stream(slot.gpu.copy_stream);
-    CUcontext stream_ctx{nullptr};
-    if (named_stream && cuda->StreamGetCtx != nullptr) {
-      auto ctx_rc = cuda->StreamGetCtx(slot.gpu.copy_stream, &stream_ctx);
-      if (ctx_rc == CUDA_ERROR_NOT_INITIALIZED) {
-        if (auto const init_rc = cuda->Init(0); init_rc == CUDA_SUCCESS) {
-          ctx_rc = cuda->StreamGetCtx(slot.gpu.copy_stream, &stream_ctx);
-        } else {
-          finish_device_copy_error(slot, init_rc, "cuInit", is_context_dead_cuda_error(init_rc));
-          return;
-        }
-      }
-      if (ctx_rc != CUDA_SUCCESS) {
-        finish_device_copy_error(
-          slot, ctx_rc, "cuStreamGetCtx", is_context_dead_cuda_error(ctx_rc));
-        return;
-      }
-    } else if (!named_stream && slot.node != nullptr) {
-      stream_ctx = slot.node->legacy_ctx();
-    }
-
+    // Pre-launch: bind target device primary context and validate stream/capture/pinnedness.
     auto const primary = _cuda_ctx_cache.acquire_primary(device_id);
     if (primary.rc != CUDA_SUCCESS) {
       finish_device_copy_error(
-        slot, primary.rc, "cuDevicePrimaryCtxRetain", is_context_dead_cuda_error(primary.rc));
+        slot, primary.rc, "cuDevicePrimaryCtxRetain", is_fatal_cuda_error(primary.rc));
       return;
     }
 
-    bool const use_non_primary = (stream_ctx != nullptr && stream_ctx != primary.ctx);
-    if (!use_non_primary) {
-      slot.gpu.copy_ctx            = primary.ctx;
-      slot.gpu.copy_device         = primary.device;
-      slot.gpu.copy_ctx_is_primary = true;
-      slot.gpu.owns_primary_ctx    = primary.slot_owned;
-      slot.gpu.copy_event_owned    = primary.slot_owned;
-      auto const bind_res          = _cuda_ctx_cache.bind_context(
-        primary.ctx, device_id, /*is_primary=*/true, /*verify_current=*/!named_stream);
-      if (bind_res.rc != CUDA_SUCCESS) {
-        finish_device_copy_error(slot, bind_res.rc, "cuCtxSetCurrent", bind_res.driver_dead);
+    bool const named_stream   = !kvikio::is_default_cuda_stream(slot.gpu.copy_stream);
+    slot.gpu.copy_ctx         = primary.ctx;
+    slot.gpu.copy_device      = primary.device;
+    slot.gpu.owns_primary_ctx = primary.slot_owned;
+    slot.gpu.copy_event_owned = primary.slot_owned;
+    auto const bind_res =
+      _cuda_ctx_cache.bind_context(primary.ctx, device_id, /*verify_current=*/!named_stream);
+    if (bind_res.rc != CUDA_SUCCESS) {
+      finish_device_copy_error(slot, bind_res.rc, "cuCtxSetCurrent", bind_res.driver_dead);
+      return;
+    }
+
+    if (named_stream) {
+      CUcontext stream_ctx{nullptr};
+      auto const ctx_rc = cuda->StreamGetCtx(slot.gpu.copy_stream, &stream_ctx);
+      if (ctx_rc != CUDA_SUCCESS) {
+        finish_device_copy_error(slot, ctx_rc, "cuStreamGetCtx", is_fatal_cuda_error(ctx_rc));
         return;
       }
-    } else {
-      if (primary.slot_owned) {
-        _cuda_ctx_cache.release_slot_primary(primary.ctx, primary.device, /*may_be_bound=*/false);
-      }
-      slot.gpu.copy_ctx            = stream_ctx;
-      slot.gpu.copy_device         = 0;
-      slot.gpu.copy_ctx_is_primary = false;
-      slot.gpu.owns_primary_ctx    = false;
-      slot.gpu.copy_event_owned    = true;
-      auto const bind_res          = _cuda_ctx_cache.bind_context(
-        stream_ctx, -1, /*is_primary=*/false, /*verify_current=*/!named_stream);
-      if (bind_res.rc != CUDA_SUCCESS) {
-        finish_device_copy_error(slot, bind_res.rc, "cuCtxSetCurrent", bind_res.driver_dead);
+      if (stream_ctx != primary.ctx) {
+        finish_device_copy_error(
+          slot,
+          CUDA_ERROR_INVALID_CONTEXT,
+          "cuStreamGetCtx: named stream must belong to target device primary context",
+          /*target_context_dead=*/false);
         return;
       }
     }
 
     if (auto const cap_rc = check_stream_not_capturing(*cuda, slot.gpu.copy_stream);
         cap_rc != CUDA_SUCCESS) {
-      finish_device_copy_error(
-        slot, cap_rc, "cuStreamIsCapturing", is_context_dead_cuda_error(cap_rc));
+      finish_device_copy_error(slot, cap_rc, "cuStreamIsCapturing", is_fatal_cuda_error(cap_rc));
       return;
+    }
+
+    build_h2d_segments(slot.op, slot.gpu, _copy_dsts, _copy_srcs, _copy_sizes);
+    if (slot.gpu.has_host_target) {
+      if (auto const pin_rc = check_h2d_srcs_pinned(*cuda, _copy_srcs, _copy_sizes);
+          pin_rc != CUDA_SUCCESS) {
+        if (pin_rc == CUDA_ERROR_INVALID_VALUE) {
+          finish_device_copy_invalid_arg(
+            slot, "kvikio: dual-target slice requires CUDA page-locked (pinned) host memory");
+        } else {
+          finish_device_copy_error(slot, pin_rc, "cuMemHostGetFlags", is_fatal_cuda_error(pin_rc));
+        }
+        return;
+      }
     }
 
     CUevent ev{nullptr};
@@ -1003,14 +913,13 @@ class IoUringReactor::Worker {
                              ? cuda->EventCreate(&ev, CU_EVENT_DISABLE_TIMING)
                              : _event_pool.acquire(device_id, ev);
     if (ev_rc != CUDA_SUCCESS) {
-      finish_device_copy_error(slot, ev_rc, "cuEventCreate", is_context_dead_cuda_error(ev_rc));
+      finish_device_copy_error(slot, ev_rc, "cuEventCreate", is_fatal_cuda_error(ev_rc));
       return;
     }
 
     // Post-launch boundary: once `cuda_memcpy_batch_async_noexcept` is invoked, DMA may be reading
-    // staging / host buffers until `EventQuery == SUCCESS`, `StreamQuery == SUCCESS`, or a verified
-    // terminal context/driver death proof (F01/O1).
-    build_h2d_segments(slot.op, slot.gpu, _copy_dsts, _copy_srcs, _copy_sizes);
+    // staging / host buffers until `EventQuery == SUCCESS`, `StreamQuery == SUCCESS`, or a fatal
+    // context/driver error proves DMA has stopped.
     CUresult copy_rc = CUDA_ERROR_UNKNOWN;
     try {
       copy_rc = cuda->cuda_memcpy_batch_async_noexcept(_copy_dsts,
@@ -1022,8 +931,6 @@ class IoUringReactor::Worker {
     } catch (...) {
       copy_rc = CUDA_ERROR_UNKNOWN;
     }
-    // Even a failed launch can leave earlier segments in flight. Keep the one-shot event
-    // with the slot through the drain, just as for a failed record. Neither may be recycled.
     char const* copy_op = "cuMemcpyBatchAsync";
     if (copy_rc == CUDA_SUCCESS) {
       copy_op = "cuEventRecord";
@@ -1039,7 +946,7 @@ class IoUringReactor::Worker {
       slot.gpu.copy_poll_mode = CopyPollMode::EVENT_QUERY;
     } else {
       suppress_slot_device(slot);
-      if (is_context_dead_cuda_error(copy_rc)) {
+      if (is_fatal_cuda_error(copy_rc)) {
         settle_copy_slot_dead(slot, copy_rc, copy_op, is_driver_dead_cuda_error(copy_rc));
         return;
       }
@@ -1048,31 +955,28 @@ class IoUringReactor::Worker {
       slot.gpu.copy_error     = copy_rc;
       slot.gpu.copy_error_op  = copy_op;
     }
-    if (!finish_pending_copy_poll(slot)) { _pending_copies.push_back(slot.index); }
+    _pending_copies.push_back(slot.index);
   }
 
-  /// Poll one `COPYING` slot; returns true iff the slot settled and was released (D2-A / F01).
+  /// Poll one `COPYING` slot; returns true iff the slot settled and was released.
   [[nodiscard]] bool try_complete_copy_slot(IoSlot& slot) noexcept
   {
     bool const verify_current = kvikio::is_default_cuda_stream(slot.gpu.copy_stream);
-    auto const bind_res       = _cuda_ctx_cache.bind_context(
-      slot.gpu.copy_ctx, slot.gpu.copy_device_id, slot.gpu.copy_ctx_is_primary, verify_current);
+    auto const bind_res =
+      _cuda_ctx_cache.bind_context(slot.gpu.copy_ctx, slot.gpu.copy_device_id, verify_current);
     if (bind_res.rc != CUDA_SUCCESS) {
-      if (bind_res.driver_dead) {
-        settle_copy_slot_dead(slot, bind_res.rc, "cuCtxSetCurrent", /*driver_dead=*/true);
+      if (is_fatal_cuda_error(bind_res.rc)) {
+        settle_copy_slot_dead(slot, bind_res.rc, "cuCtxSetCurrent", bind_res.driver_dead);
         return true;
       }
-      // Non-driver-dead bind failure (`201`, unattributed `709`, `911`, `805`, `999`): never query
-      // a potentially mismatched default stream and never release staging prematurely. Detach if
-      // non-primary (in case `CtxSetCurrent` switched before returning error) and retry next tick.
-      return finish_pending_copy_poll(slot);
+      return false;
     }
 
     kvikio::cudaAPI* cuda = nullptr;
     try {
       cuda = &kvikio::cudaAPI::instance();
     } catch (...) {
-      return finish_pending_copy_poll(slot);
+      return false;
     }
 
     if (slot.gpu.copy_poll_mode == CopyPollMode::EVENT_QUERY) {
@@ -1081,51 +985,31 @@ class IoUringReactor::Worker {
         settle_copy_slot_done(slot, /*destroy_event=*/false);
         return true;
       }
-      if (ev_rc == CUDA_ERROR_NOT_READY) { return finish_pending_copy_poll(slot); }
-      if (is_context_dead_cuda_error(ev_rc)) {
+      if (ev_rc == CUDA_ERROR_NOT_READY) { return false; }
+      if (is_fatal_cuda_error(ev_rc)) {
         settle_copy_slot_dead(slot, ev_rc, "cuEventQuery", is_driver_dead_cuda_error(ev_rc));
         return true;
       }
       if (ev_rc == CUDA_ERROR_INVALID_CONTEXT) {
         _cuda_ctx_cache.mark_user_callback_ran();
-        if (!bind_res.freshly_bound) {
-          // Thread binding may have gone stale; re-bind `slot.gpu.copy_ctx` on the next tick
-          // before querying the stream (F01).
-          return finish_pending_copy_poll(slot);
-        }
-        // `slot.gpu.copy_ctx` was freshly bound/verified on this tick: fall through to query the
-        // exact verified `slot.gpu.copy_stream` while keeping `copy_event` intact if still busy.
+        if (!bind_res.freshly_bound) { return false; }
       }
-
-      // Non-terminal event error (e.g. `911`, `999`, `INVALID_HANDLE`): keep `copy_event` intact
-      // and check the verified `copy_stream` once; release only on `StreamQuery == SUCCESS` or a
-      // verified context-dead error.
-      auto const stream_rc = cuda->StreamQuery(slot.gpu.copy_stream);
-      if (stream_rc == CUDA_SUCCESS) {
-        settle_copy_slot_done(slot, /*destroy_event=*/true);
-        return true;
-      }
-      if (is_context_dead_cuda_error(stream_rc)) {
-        settle_copy_slot_dead(
-          slot, stream_rc, "cuStreamQuery", is_driver_dead_cuda_error(stream_rc));
-        return true;
-      }
-      if (stream_rc == CUDA_ERROR_INVALID_CONTEXT) { _cuda_ctx_cache.mark_user_callback_ran(); }
-      return finish_pending_copy_poll(slot);
+      suppress_slot_device(slot);
+      slot.gpu.copy_poll_mode = CopyPollMode::STREAM_QUERY;
+      merge_slot_error(slot.gpu.copy_error, slot.gpu.copy_error_op, ev_rc, "cuEventQuery");
     }
 
-    // `CopyPollMode::STREAM_QUERY`: draining after non-dead H2D launch or `cuEventRecord` failure.
     auto const stream_rc = cuda->StreamQuery(slot.gpu.copy_stream);
     if (stream_rc == CUDA_SUCCESS) {
       settle_copy_slot_done(slot, /*destroy_event=*/true);
       return true;
     }
-    if (is_context_dead_cuda_error(stream_rc)) {
+    if (is_fatal_cuda_error(stream_rc)) {
       settle_copy_slot_dead(slot, stream_rc, "cuStreamQuery", is_driver_dead_cuda_error(stream_rc));
       return true;
     }
     if (stream_rc == CUDA_ERROR_INVALID_CONTEXT) { _cuda_ctx_cache.mark_user_callback_ran(); }
-    return finish_pending_copy_poll(slot);
+    return false;
   }
 
   void poll_copy_completions() noexcept
@@ -1163,20 +1047,6 @@ class IoUringReactor::Worker {
           node->device_tracker.suppress_device_slice(
             node->slice_index, dev_range.size, isect_end - isect_begin, &_slice_device_pool);
         }
-        if (slice.host_chunks.empty() && slice.host_buffer != nullptr) {
-          node->device_tracker.suppress_split_host(node->slice_index,
-                                                   contiguous_host_chunk_key,
-                                                   slice.range.size,
-                                                   rem_end - rem_begin,
-                                                   &_slice_device_pool);
-        } else if (!slice.host_chunks.empty() && node->byte_cursor != 0) {
-          auto const& chunk = slice.host_chunks[node->chunk_cursor];
-          node->device_tracker.suppress_split_host(node->slice_index,
-                                                   node->chunk_cursor,
-                                                   chunk.range.size,
-                                                   chunk.range.size - node->byte_cursor,
-                                                   &_slice_device_pool);
-        }
       }
     }
 
@@ -1201,16 +1071,13 @@ class IoUringReactor::Worker {
     _high_turns_over_low = 0;
   }
 
-  [[nodiscard]] bool node_is_runnable_now(RequestNode const& node) noexcept
+  [[nodiscard]] bool node_is_runnable_now(RequestNode const& node) const noexcept
   {
     if (!_staging_free.empty() || _staging_blocks.empty() || node.empty()) { return true; }
     auto const& cur_slice = node.slices()[node.slice_index];
     bool const has_host_target =
       (cur_slice.host_buffer != nullptr || !cur_slice.host_chunks.empty());
-    bool const has_device_target = (cur_slice.device_buffer != nullptr);
-    if (!has_device_target) { return true; }
-    if (!has_host_target) { return false; }
-    return !classify_dual_target_op(_cuda_ctx_cache, node, cur_slice).use_staging;
+    return has_host_target || cur_slice.device_buffer == nullptr;
   }
 
   void cancel_stopped_work() noexcept
@@ -1345,16 +1212,12 @@ class IoUringReactor::Worker {
       slot.bytes_read += completed;
 
       if (slot.bytes_read >= slot.op.expected_bytes) {
-        if (slot.gpu.staged_dual_target) {
-          copy_staged_to_host(slot.op, slot.gpu, slot.gpu.logical_range.size);
-        }
         bool const is_contiguous_dual = slot.gpu.has_host_target && slot.op.slice != nullptr &&
                                         slot.op.slice->device_buffer != nullptr &&
                                         slot.op.slice->host_chunks.empty();
         if (slot.gpu.needs_h2d) {
           start_device_copy(slot);
-        } else if (slot.gpu.staged_dual_target || is_contiguous_dual) {
-          release_staging_blocks(slot);
+        } else if (is_contiguous_dual) {
           emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
           auto* const req_node = std::exchange(slot.node, nullptr);
           release_node_worker_credit(req_node);
@@ -1371,8 +1234,8 @@ class IoUringReactor::Worker {
         continue;
       }
       // Never publish HOST chunks early for an op intersecting `device_range` (GPU will still read
-      // them during H2D) or a staged dual-target op (data is still in staging until CPU memcpy).
-      if (completed > 0 && !slot.gpu.needs_h2d && !slot.gpu.staged_dual_target) {
+      // them during H2D).
+      if (completed > 0 && !slot.gpu.needs_h2d) {
         slot.op.publish_filled_chunks(slot.bytes_read);
         _cuda_ctx_cache.mark_user_callback_ran();
       }
@@ -1471,16 +1334,9 @@ class IoUringReactor::Worker {
         return {false, ops_done, false};
       }
       bool const is_pure_device = (!has_host_target && has_device_target);
-      DualTargetPlanHint const dual_hint =
-        (has_host_target && has_device_target)
-          ? classify_dual_target_op(_cuda_ctx_cache, *node, cur_slice)
-          : DualTargetPlanHint{};
-      bool const is_staged_dual = dual_hint.use_staging;
-
-      if ((is_pure_device || is_staged_dual) && _staging_free.empty()) {
+      if (is_pure_device && _staging_free.empty()) {
         // Backpressure: all staging blocks are held by in-flight reads/H2D copies; yield so
-        // host-only requests (including LOW-priority ones) can still make progress while copies
-        // drain.
+        // host-only / dual-target requests can still make progress while copies drain.
         return {true, ops_done, true};
       }
 
@@ -1492,13 +1348,10 @@ class IoUringReactor::Worker {
       auto const backlog =
         std::max(_reactor._queued_bytes.load(std::memory_order_relaxed), node->remaining_bytes());
       PlanStep step{};
-      if (is_pure_device || is_staged_dual) {
+      if (is_pure_device) {
         auto staging = staging_pool_view();
         try {
-          step = is_pure_device
-                   ? plan_staged_device_op(*node, slot.op, slot.gpu, staging, backlog)
-                   : plan_staged_dual_target_op(
-                       *node, slot.op, slot.gpu, staging, backlog, dual_hint.max_bytes);
+          step = plan_staged_device_op(*node, slot.op, slot.gpu, staging, backlog);
         } catch (...) {
           release_staging_blocks(slot);
           slot.gpu.reset();
@@ -1509,12 +1362,7 @@ class IoUringReactor::Worker {
         }
       } else {
         try {
-          step = plan_next_op_into(*node,
-                                   slot.op,
-                                   _reactor._config.use_direct_io,
-                                   backlog,
-                                   dual_hint.max_bytes,
-                                   dual_hint.max_chunk_end);
+          step = plan_next_op_into(*node, slot.op, _reactor._config.use_direct_io, backlog);
         } catch (...) {
           slot.op.clear();
           _available_slots.release(slot_idx);
@@ -1522,14 +1370,11 @@ class IoUringReactor::Worker {
           cancel_node(node, std::current_exception());
           return {false, ops_done, false};
         }
-        slot.gpu.logical_range = ByteRange{slot.op.io_range.offset, slot.op.expected_bytes};
-        slot.gpu.staged_chunk_byte_offset = 0;
-        slot.gpu.has_host_target          = true;
-        slot.gpu.staged_dual_target       = false;
-        slot.gpu.staged_subchunk          = false;
-        slot.gpu.allow_fixed              = false;
-        slot.gpu.used_fixed               = false;
-        slot.gpu.device_settled           = false;
+        slot.gpu.logical_range   = ByteRange{slot.op.io_range.offset, slot.op.expected_bytes};
+        slot.gpu.has_host_target = true;
+        slot.gpu.allow_fixed     = false;
+        slot.gpu.used_fixed      = false;
+        slot.gpu.device_settled  = false;
         configure_slot_device_intersection(slot.gpu, *node, cur_slice);
       }
 
@@ -1622,10 +1467,14 @@ class IoUringReactor::Worker {
             break;
           }
         } else if (trigger_grant) {
-          if (!low_head_ran && !bypass_low_ran && !_local_low.empty()) {
+          if (!low_head_ran && !any_low_stalled_this_pass && !bypass_low_ran &&
+              !_local_low.empty()) {
             serving_grant_owner = true;
           } else if (!_local_high.empty()) {
             serve_low = false;
+          } else if (!any_high_runnable_left && any_low_stalled_this_pass && !low_head_ran &&
+                     !bypass_low_ran && !_local_low.empty()) {
+            staging_bypass = true;
           } else {
             break;
           }

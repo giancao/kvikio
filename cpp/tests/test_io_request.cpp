@@ -75,19 +75,6 @@ class CaptureTransport final : public kd::Transport {
     if (rejected_device_id >= 0 && device_id == rejected_device_id) { return false; }
     return true;
   }
-  [[nodiscard]] CUstream acquire_per_thread_stream(int device_id) override
-  {
-    ++ptds_acquire_count;
-    last_ptds_acquire_device = device_id;
-    last_ptds_acquire_thread = std::this_thread::get_id();
-    return surrogate_stream;
-  }
-  void release_per_thread_stream(int device_id, CUstream stream) noexcept override
-  {
-    ++ptds_release_count;
-    last_ptds_release_device = device_id;
-    last_ptds_released       = stream;
-  }
   [[nodiscard]] std::size_t max_contiguous_read_op_bytes() const noexcept override
   {
     return max_op_bytes;
@@ -131,14 +118,7 @@ class CaptureTransport final : public kd::Transport {
   bool device_reads_supported{false};
   int rejected_device_id{-1};
   bool throw_on_submit{false};
-  CUstream surrogate_stream{reinterpret_cast<CUstream>(std::uintptr_t{0xCAFE0001})};
   std::size_t submit_count{0};
-  std::size_t ptds_acquire_count{0};
-  std::size_t ptds_release_count{0};
-  int last_ptds_acquire_device{-1};
-  int last_ptds_release_device{-1};
-  std::thread::id last_ptds_acquire_thread{};
-  CUstream last_ptds_released{nullptr};
   std::atomic<std::size_t> wake_count{0};
   kd::RequestCore* last_owner{nullptr};
   kd::SliceObserver* last_observer{nullptr};
@@ -1525,8 +1505,8 @@ TEST(IoRequestTest, unstarted_device_sender_performs_zero_cuda_calls_and_start_r
   CaptureTransport transport;
   transport.device_reads_supported = true;
 
-  // 1. Unstarted sender / connected-but-unstarted ReadOp with device_id = -1 and
-  //    CU_STREAM_PER_THREAD must perform zero CUDA calls and never borrow a stream.
+  // 1. Unstarted sender / connected-but-unstarted ReadOp with device_id = -1 performs zero CUDA
+  //    calls; CU_STREAM_PER_THREAD is rejected synchronously with ENOTSUP for device slices.
   {
     auto desc = kd::prepare_read_desc(transport,
                                       nullptr,
@@ -1537,16 +1517,29 @@ TEST(IoRequestTest, unstarted_device_sender_performs_zero_cuda_calls_and_start_r
                                       {},
                                       kx::DirectIoPolicy::AUTO,
                                       kx::GdsPolicy::AUTO,
-                                      CU_STREAM_PER_THREAD,
+                                      nullptr,
                                       -1);
     InlineReadHolder holder{std::move(desc)};
     EXPECT_EQ(transport.submit_count, 0U);
-    EXPECT_EQ(transport.ptds_acquire_count, 0U);
-    EXPECT_EQ(transport.ptds_release_count, 0U);
   }
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] {
+      (void)kd::prepare_read_desc(transport,
+                                  nullptr,
+                                  object,
+                                  dev_slice,
+                                  false,
+                                  kx::IoPriority::HIGH,
+                                  {},
+                                  kx::DirectIoPolicy::AUTO,
+                                  kx::GdsPolicy::AUTO,
+                                  CU_STREAM_PER_THREAD,
+                                  0);
+    },
+    std::errc::not_supported));
 
   // 2. stream == nullptr resolves to CU_STREAM_LEGACY at start(); explicit device_id >= 0 skips
-  //    pointer-attribute lookup (and requires no CUDA initialization when no context is current).
+  //    pointer-attribute lookup.
   {
     auto desc = kd::prepare_read_desc(transport,
                                       nullptr,
@@ -1566,7 +1559,6 @@ TEST(IoRequestTest, unstarted_device_sender_performs_zero_cuda_calls_and_start_r
     EXPECT_EQ(transport.last_device_id, 0);
     EXPECT_EQ(transport.last_stream, CU_STREAM_LEGACY);
     EXPECT_TRUE(transport.last_has_device_target);
-    EXPECT_EQ(transport.ptds_acquire_count, 0U);
     transport.last_owner->on_complete();
     ASSERT_TRUE(waiter.wait_once());
     EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
@@ -1592,68 +1584,11 @@ TEST(IoRequestTest, unstarted_device_sender_performs_zero_cuda_calls_and_start_r
     holder.op->start_bytes(waiter);
     EXPECT_EQ(transport.last_device_id, 1);
     EXPECT_EQ(transport.last_stream, named);
-    EXPECT_EQ(transport.ptds_acquire_count, 0U);
     transport.last_owner->on_complete();
     ASSERT_TRUE(waiter.wait_once());
   }
 
-  // 4. CU_STREAM_PER_THREAD acquires surrogate stream on the start() thread and releases it upon
-  //    completion AND upon submit() failure.
-  {
-    auto desc = kd::prepare_read_desc(transport,
-                                      nullptr,
-                                      object,
-                                      dev_slice,
-                                      false,
-                                      kx::IoPriority::HIGH,
-                                      {},
-                                      kx::DirectIoPolicy::AUTO,
-                                      kx::GdsPolicy::AUTO,
-                                      CU_STREAM_PER_THREAD,
-                                      0);
-    InlineReadHolder holder{std::move(desc)};
-    SpinWaiter<std::size_t> waiter;
-    std::thread::id start_tid{};
-    std::thread starter([&] {
-      start_tid = std::this_thread::get_id();
-      holder.op->start_bytes(waiter);
-    });
-    starter.join();
-    EXPECT_EQ(transport.ptds_acquire_count, 1U);
-    EXPECT_EQ(transport.last_ptds_acquire_device, 0);
-    EXPECT_EQ(transport.last_ptds_acquire_thread, start_tid);
-    EXPECT_EQ(transport.last_stream, transport.surrogate_stream);
-    EXPECT_EQ(transport.ptds_release_count, 0U);
-    transport.last_owner->on_complete();
-    ASSERT_TRUE(waiter.wait_once());
-    EXPECT_EQ(transport.ptds_release_count, 1U);
-    EXPECT_EQ(transport.last_ptds_release_device, 0);
-    EXPECT_EQ(transport.last_ptds_released, transport.surrogate_stream);
-  }
-  {
-    transport.throw_on_submit = true;
-    auto desc                 = kd::prepare_read_desc(transport,
-                                      nullptr,
-                                      object,
-                                      dev_slice,
-                                      false,
-                                      kx::IoPriority::HIGH,
-                                                      {},
-                                      kx::DirectIoPolicy::AUTO,
-                                      kx::GdsPolicy::AUTO,
-                                      CU_STREAM_PER_THREAD,
-                                      0);
-    InlineReadHolder holder{std::move(desc)};
-    SpinWaiter<std::size_t> waiter;
-    holder.op->start_bytes(waiter);
-    ASSERT_TRUE(waiter.wait_once());
-    EXPECT_EQ(waiter.result, kd::Outcome::ERROR);
-    EXPECT_EQ(transport.ptds_acquire_count, 2U);
-    EXPECT_EQ(transport.ptds_release_count, 2U);
-    transport.throw_on_submit = false;
-  }
-
-  // 5. ReadOp::on_ready_batch forwards pre-assembled HOST+DEVICE batches intact.
+  // 4. ReadOp::on_ready_batch forwards pre-assembled HOST+DEVICE batches intact.
   {
     std::vector<kx::ReadyChunk> received;
     kx::ReadyChunkCallback cb{[](std::span<kx::ReadyChunk const> batch, void* user) noexcept {
@@ -1745,12 +1680,12 @@ TEST(IoRequestTest, read_op_emplace_into_inline_and_heap_fallback_preserves_cana
   static_assert(sizeof(kvikio::experimental::detail::ReadOp) <=
                 kvikio::experimental::detail::bytes_inline_op_size);
   static_assert(alignof(kvikio::experimental::detail::ReadOp) <= alignof(std::max_align_t));
-  static_assert(sizeof(kvikio::experimental::detail::SliceDevicePoolNode) == 40,
-                "update P2-6 memory budget if SliceDevicePoolNode layout changes");
+  static_assert(sizeof(kvikio::experimental::detail::SliceDevicePoolNode) == 32,
+                "update memory budget if SliceDevicePoolNode layout changes");
   constexpr std::size_t staged_pool_nodes = 64U * 4U;
   constexpr std::size_t staged_pool_bytes =
     staged_pool_nodes * sizeof(kvikio::experimental::detail::SliceDevicePoolNode);
-  static_assert(staged_pool_bytes == 10240);
+  static_assert(staged_pool_bytes == 8192);
   RecordProperty("sizeof_ReadOp", static_cast<int>(sizeof(kvikio::experimental::detail::ReadOp)));
   RecordProperty("alignof_ReadOp", static_cast<int>(alignof(kvikio::experimental::detail::ReadOp)));
   RecordProperty("sizeof_SliceDevicePoolNode",
@@ -1980,92 +1915,7 @@ TEST(IoRequestTest, read_op_derives_device_target_ignoring_descriptor_tail_paddi
   run_moved_with_poison(empty_dev_with_host, false, std::byte{0xFF}, false);
 }
 
-TEST(IoRequestTest,
-     slice_device_tracker_split_host_inline_co_residency_overflow_promotion_and_suppression)
-{
-  // 1. 150 concurrently parked trackers holding BOTH DEVICE + SPLIT_HOST progress on their active
-  //    slice consume ZERO nodes from a tiny shared pool (inline co-residency).
-  kd::SliceDeviceStatePool shared_pool{4};
-  std::vector<kd::SliceDeviceTracker> parked(150);
-  for (std::size_t i = 0; i < parked.size(); ++i) {
-    std::size_t const key = (i % 2 == 0) ? kd::contiguous_host_chunk_key : i;
-    EXPECT_FALSE(parked[i].record_device_bytes_copied(i, 12288, 4096, &shared_pool));
-    EXPECT_FALSE(parked[i].record_split_host_bytes(i, key, 12288, 4096, &shared_pool));
-    EXPECT_EQ(parked[i].active_count(), 2U);
-  }
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  for (std::size_t i = 0; i < parked.size(); ++i) {
-    std::size_t const key = (i % 2 == 0) ? kd::contiguous_host_chunk_key : i;
-    EXPECT_TRUE(parked[i].record_device_bytes_copied(i, 12288, 8192, &shared_pool));
-    EXPECT_TRUE(parked[i].record_split_host_bytes(i, key, 12288, 8192, &shared_pool));
-    EXPECT_EQ(parked[i].active_count(), 0U);
-  }
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  // 2. Multi-subchunk overflow within the same slice: completing inline chunk 0 promotes overflow
-  //    chunk 1 into the inline host slot while preserving slice 0's inline DEVICE entry.
-  kd::SliceDeviceTracker tracker;
-  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 16384, 4096, &shared_pool));
-  EXPECT_FALSE(tracker.record_split_host_bytes(0, 0, 8192, 4096, &shared_pool));
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-  EXPECT_FALSE(tracker.record_split_host_bytes(0, 1, 8192, 4096, &shared_pool));
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity() - 1U);
-
-  EXPECT_TRUE(tracker.record_split_host_bytes(0, 0, 8192, 4096, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 2U);  // slice 0 DEVICE + promoted slice 0 chunk 1 HOST
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  EXPECT_TRUE(tracker.record_split_host_bytes(0, 1, 8192, 4096, &shared_pool));
-  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 16384, 12288, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 0U);
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  // 3. Cross-slice promotion: slice 0 (DEVICE+HOST) inline, slice 1 (DEVICE+HOST) in overflow.
-  //    Completing slice 0 promotes BOTH slice 1 DEVICE and slice 1 HOST into inline (0 pool nodes).
-  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 8192, 4096, &shared_pool));
-  EXPECT_FALSE(
-    tracker.record_split_host_bytes(0, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool));
-  EXPECT_FALSE(tracker.record_device_bytes_copied(1, 8192, 4096, &shared_pool));
-  EXPECT_FALSE(
-    tracker.record_split_host_bytes(1, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool));
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity() - 2U);
-
-  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 8192, 4096, &shared_pool));
-  EXPECT_TRUE(
-    tracker.record_split_host_bytes(0, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 2U);
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  EXPECT_TRUE(tracker.record_device_bytes_copied(1, 8192, 4096, &shared_pool));
-  EXPECT_TRUE(
-    tracker.record_split_host_bytes(1, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 0U);
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-
-  // 4. Split-host suppression & 64-bit chunk_key isolation.
-  constexpr std::size_t low_key  = 0;
-  constexpr std::size_t high_key = std::size_t{1} << 32;
-  EXPECT_FALSE(tracker.record_split_host_bytes(5, low_key, 8192, 4096, &shared_pool));
-  EXPECT_FALSE(tracker.record_split_host_bytes(5, high_key, 8192, 4096, &shared_pool));
-  tracker.suppress_split_host(5, low_key, 8192, 4096, &shared_pool);
-  EXPECT_EQ(tracker.active_count(), 1U);  // low_key settled & released; high_key promoted inline
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-  EXPECT_TRUE(tracker.record_split_host_bytes(5, high_key, 8192, 4096, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 0U);
-
-  // Full immediate failure consumes no state; partial suppression silences remaining bytes.
-  tracker.suppress_split_host(6, kd::contiguous_host_chunk_key, 8192, 8192, &shared_pool);
-  EXPECT_EQ(tracker.active_count(), 0U);
-  tracker.suppress_split_host(7, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool);
-  EXPECT_EQ(tracker.active_count(), 1U);
-  EXPECT_FALSE(
-    tracker.record_split_host_bytes(7, kd::contiguous_host_chunk_key, 8192, 4096, &shared_pool));
-  EXPECT_EQ(tracker.active_count(), 0U);
-  EXPECT_EQ(shared_pool.free_count(), shared_pool.capacity());
-}
-
-TEST(IoRequestTest, p0_4_connected_unstarted_batch_read_never_dereferences_borrowed_slices)
+TEST(IoRequestTest, connected_unstarted_batch_read_never_dereferences_borrowed_slices)
 {
   auto const object = std::make_shared<DummyObject const>(65536);
   std::array<std::byte, 4096> host_buf{};

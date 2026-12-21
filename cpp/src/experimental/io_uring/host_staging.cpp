@@ -119,14 +119,16 @@ class ScopedTemporaryCudaContext {
     if (auto const rc = cuda.Init(0); rc != CUDA_SUCCESS) {
       throw CudaError(rc, "cuInit failed while validating host staging");
     }
+    CUcontext current{nullptr};
+    if (CUresult const get_rc = cuda.CtxGetCurrent(&current); get_rc != CUDA_SUCCESS) {
+      throw CudaError(get_rc, "cuCtxGetCurrent failed while validating host staging");
+    }
+    if (device_id < 0 && current != nullptr) { return; }
+
     int const target_device = device_id >= 0 ? device_id : 0;
     CUdevice dev{0};
     if (auto const rc = cuda.DeviceGet(&dev, target_device); rc != CUDA_SUCCESS) {
       throw CudaError(rc, "cuDeviceGet failed while validating host staging");
-    }
-    CUcontext current{nullptr};
-    if (CUresult const get_rc = cuda.CtxGetCurrent(&current); get_rc != CUDA_SUCCESS) {
-      throw CudaError(get_rc, "cuCtxGetCurrent failed while validating host staging");
     }
     if (current != nullptr) {
       CUdevice current_dev{0};
@@ -281,7 +283,7 @@ HostStagingPool HostStagingPool::from_external(HostStagingOptions const& options
   int const target_device = device_id >= 0 ? device_id : 0;
   auto& cuda              = kvikio::cudaAPI::instance();
   ScopedTemporaryCudaContext ctx_guard{cuda, target_device};
-  auto const query_portable_page = [&cuda](void* ptr) -> unsigned int {
+  auto const check_portable_endpoint = [&cuda](void* ptr) {
     unsigned int flags = 0;
     auto const rc      = cuda.MemHostGetFlags(&flags, ptr);
     if (rc == CUDA_ERROR_INVALID_VALUE) {
@@ -294,52 +296,13 @@ HostStagingPool HostStagingPool::from_external(HostStagingOptions const& options
       throw_invalid(
         "caller-provided host staging block must be portable CUDA page-locked host memory");
     }
-    return flags;
   };
-  auto const query_device_ptr = [&cuda](void* ptr) -> CUdeviceptr {
-    CUdeviceptr dev_ptr{0};
-    auto const dptr_rc = cuda.MemHostGetDevicePointer(&dev_ptr, ptr, 0);
-    if (dptr_rc == CUDA_ERROR_INVALID_VALUE) {
-      throw_invalid(
-        "caller-provided host staging block is not device-mapped CUDA page-locked host memory");
-    }
-    if (dptr_rc != CUDA_SUCCESS) {
-      throw CudaError(dptr_rc, "cuMemHostGetDevicePointer failed while validating host staging");
-    }
-    return dev_ptr;
-  };
-  // Validate every 4 KiB page (plus the final byte) so interior unpinned holes, non-portable
-  // pages, or stitched separate registrations with discontinuous device aliases are caught up
-  // front before io_uring registration or `cuMemcpyBatchAsync` device-alias translation.
+  // O(1) endpoint sanity check per block (caller precondition: each entire block is portable
+  // CUDA page-locked host memory).
   for (void* const ptr : options.blocks) {
-    auto* const base               = static_cast<std::uint8_t*>(ptr);
-    unsigned int const base_flags  = query_portable_page(base);
-    bool const expect_devicemap    = (base_flags & CU_MEMHOSTREGISTER_DEVICEMAP) != 0U;
-    CUdeviceptr const base_dev_ptr = expect_devicemap ? query_device_ptr(base) : CUdeviceptr{0};
-
-    auto const validate_subpage = [&](std::size_t off) {
-      unsigned int const flags  = query_portable_page(base + off);
-      bool const page_devicemap = (flags & CU_MEMHOSTREGISTER_DEVICEMAP) != 0U;
-      if (page_devicemap != expect_devicemap) {
-        throw_invalid(
-          "caller-provided host staging block mixes device-mapped and non-device-mapped CUDA "
-          "registrations");
-      }
-      if (expect_devicemap) {
-        CUdeviceptr const page_dev_ptr = query_device_ptr(base + off);
-        if (page_dev_ptr != base_dev_ptr + off) {
-          throw_invalid(
-            "caller-provided host staging block does not have a single contiguous CUDA device "
-            "mapping");
-        }
-      }
-    };
-
-    for (std::size_t off = staging_block_alignment; off < options.block_bytes;
-         off += staging_block_alignment) {
-      validate_subpage(off);
-    }
-    validate_subpage(options.block_bytes - 1U);
+    auto* const base = static_cast<std::uint8_t*>(ptr);
+    check_portable_endpoint(base);
+    check_portable_endpoint(base + options.block_bytes - 1U);
   }
   ctx_guard.restore();
 

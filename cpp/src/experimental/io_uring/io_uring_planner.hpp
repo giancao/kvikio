@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -315,15 +314,6 @@ void fill_remaining_iovecs(std::span<iovec const> source, std::size_t skip, Outp
   return static_cast<unsigned>(std::min(bytes, max_read_sqe_bytes));
 }
 
-/// Signed file range used where external or legacy offsets may be negative.
-struct SignedByteRange {
-  std::int64_t offset{0};
-  std::int64_t size{0};
-
-  friend constexpr bool operator==(SignedByteRange const&,
-                                   SignedByteRange const&) noexcept = default;
-};
-
 /// Return `lhs + rhs`, saturating at `SIZE_MAX` on overflow.
 [[nodiscard]] constexpr std::size_t saturating_add(std::size_t lhs, std::size_t rhs) noexcept
 {
@@ -368,38 +358,10 @@ struct SignedByteRange {
                                           std::size_t file_size,
                                           std::size_t alignment = io_block_size) noexcept;
 
-/// Signed-offset overload of `align_to_physical`; drops negative offsets and non-positive sizes.
-[[nodiscard]] ByteRange align_to_physical(SignedByteRange logical,
-                                          std::size_t file_size,
-                                          std::size_t alignment = io_block_size) noexcept;
-
-/// Align each valid range outward to @p alignment bytes, sort by offset, and merge overlapping or
-/// adjacent ranges separated by at most @p max_gap bytes.
-///
-/// Drops empty ranges and ranges with `offset >= INT64_MAX`, and clamps all endpoints to
-/// `INT64_MAX` (and `align_up(*file_size, alignment)` when @p file_size is given).
-[[nodiscard]] std::vector<ByteRange> align_and_coalesce(
-  std::span<ByteRange const> ranges,
-  std::size_t alignment                = io_block_size,
-  std::size_t max_gap                  = 0,
-  std::optional<std::size_t> file_size = std::nullopt);
-
-/// Signed-offset overload of `align_and_coalesce`; drops negative offsets and non-positive sizes.
-[[nodiscard]] std::vector<ByteRange> align_and_coalesce(
-  std::span<SignedByteRange const> ranges,
-  std::size_t alignment                = io_block_size,
-  std::size_t max_gap                  = 0,
-  std::optional<std::size_t> file_size = std::nullopt);
-
 /// Plan the next physical read from @p node's cursor directly into @p out and advance @p node.
-/// Optional @p max_bytes (for contiguous slices) and @p max_chunk_end (for scatter slices) stop
-/// the op at a boundary before an intersecting pageable `device_range`.
-[[nodiscard]] PlanStep plan_next_op_into(
-  RequestNode& node,
-  IoUringOp& out,
-  bool use_direct_io,
-  std::size_t backlog_bytes,
-  std::size_t max_bytes     = std::numeric_limits<std::size_t>::max(),
-  std::size_t max_chunk_end = std::numeric_limits<std::size_t>::max());
+[[nodiscard]] PlanStep plan_next_op_into(RequestNode& node,
+                                         IoUringOp& out,
+                                         bool use_direct_io,
+                                         std::size_t backlog_bytes);
 
 }  // namespace kvikio::experimental::detail

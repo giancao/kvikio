@@ -25,8 +25,6 @@ inline constexpr std::size_t max_events_per_bucket = 64;
 /// - Grouped staged workers (`grouped_device_id >= 0`): 1 dedicated entry (supports any ordinal).
 /// - Ungrouped staged workers (`grouped_device_id < 0`): 64 direct-indexed entries (`0..63`);
 ///   ordinals `>= 64` bypass the cache via a single slot-owned retain/release pair.
-/// - Caller-owned non-primary contexts are bound for a single CUDA operation scope and detached via
-///   one `cuCtxSetCurrent(nullptr)` call before returning to the event loop or invoking callbacks.
 class WorkerCudaContextCache {
  public:
   struct PrimaryAcquireResult {
@@ -77,29 +75,22 @@ class WorkerCudaContextCache {
   /// Acquire (or look up in O(1)) the primary context for @p target_device without binding it.
   [[nodiscard]] PrimaryAcquireResult acquire_primary(int target_device) noexcept;
 
-  /// Bind @p target_ctx on this worker thread via single-call `cuCtxSetCurrent`.
+  /// Bind primary context @p target_ctx on this worker thread via single-call `cuCtxSetCurrent`.
   /// When `_bound_ctx == target_ctx`, performs 0 CUDA calls unless @p verify_current or
   /// `_dirty_after_callback` is set (in which case it checks `cuCtxGetCurrent` and restores if
   /// needed).
   [[nodiscard]] BindResult bind_context(CUcontext target_ctx,
                                         int device_id,
-                                        bool is_primary,
                                         bool verify_current = false) noexcept;
 
   /// Convenience wrapper: acquire and bind @p target_device's primary context (used at grouped
-  /// worker startup and in white-box unit tests).
+  /// worker startup and in unit tests).
   [[nodiscard]] BindPrimaryResult bind_primary(int target_device,
                                                bool verify_current = false) noexcept;
-
-  /// Fail-straight single-call detach (`cuCtxSetCurrent(nullptr)`) at the end of a non-primary
-  /// CUDA operation scope. Never calls `cuCtxPopCurrent` or retries speculatively; on non-driver-
-  /// dead failure, marks binding dirty and returns the raw `CUresult`.
-  [[nodiscard]] CUresult detach_non_primary(CUcontext ctx) noexcept;
 
   /// Unbind (if current or dirty when @p may_be_bound is true) and release one slot-owned uncached
   /// primary context (`>= 64`). Caller must invoke only after DMA has stopped and any slot-owned
   /// `CUevent` has been destroyed.
-  /// Return the detach result for the same slot-level error merge as borrowed contexts.
   CUresult release_slot_primary(CUcontext ctx, CUdevice dev, bool may_be_bound = true) noexcept;
 
   /// Unbind any current context and release all cached primary contexts (skips empty entries).

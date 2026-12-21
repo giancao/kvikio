@@ -823,13 +823,10 @@ TEST(IoUringPlannerTest, dynamic_io_target_is_backlog_and_slot_aware)
             kd::max_dynamic_io_size);
 }
 
-TEST(IoUringPlannerTest, align_to_physical_and_coalesce_handle_bounds_and_overflow)
+TEST(IoUringPlannerTest, align_to_physical_handles_bounds_and_overflow)
 {
-  constexpr auto i64_max = std::numeric_limits<std::int64_t>::max();
-  constexpr auto i64_min = std::numeric_limits<std::int64_t>::min();
   constexpr auto max_end = kd::max_file_range_end;
 
-  // align_to_physical: unaligned, aligned, EOF cap, past EOF, alignment=0, non-power-of-two.
   EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 20'000),
             (kx::ByteRange{4096, 12'288}));
   EXPECT_EQ(kd::align_to_physical(kx::ByteRange{4096, 8192}, 20'000), (kx::ByteRange{4096, 8192}));
@@ -844,70 +841,6 @@ TEST(IoUringPlannerTest, align_to_physical_and_coalesce_handle_bounds_and_overfl
   EXPECT_EQ(kd::align_to_physical(kx::ByteRange{max_end - 1, 10}, max_end),
             (kx::ByteRange{max_end - 4095, 4095}));
   EXPECT_EQ(kd::align_to_physical(kx::ByteRange{max_end, 1}, max_end), (kx::ByteRange{0, 0}));
-  EXPECT_EQ(kd::align_to_physical(kd::SignedByteRange{-10, 50}, 20'000), (kx::ByteRange{0, 0}));
-  EXPECT_EQ(kd::align_to_physical(kd::SignedByteRange{10, -5}, 20'000), (kx::ByteRange{0, 0}));
-
-  // align_and_coalesce: overlapping/adjacent merge, disjoint stay separate, max_gap, EOF cap.
-  std::array<kx::ByteRange, 4> const overlapping{
-    kx::ByteRange{8193, 100},
-    kx::ByteRange{1, 100},
-    kx::ByteRange{4095, 2},
-    kx::ByteRange{0, 0},
-  };
-  auto const merged = kd::align_and_coalesce(overlapping);
-  ASSERT_EQ(merged.size(), 1U);
-  EXPECT_EQ(merged[0], (kx::ByteRange{0, 12'288}));
-
-  std::array<kx::ByteRange, 3> const disjoint{
-    kx::ByteRange{9000, 100},
-    kx::ByteRange{100, 100},
-    kx::ByteRange{3000, 100},
-  };
-  auto const separate = kd::align_and_coalesce(disjoint);
-  ASSERT_EQ(separate.size(), 2U);
-  EXPECT_EQ(separate[0], (kx::ByteRange{0, 4096}));
-  EXPECT_EQ(separate[1], (kx::ByteRange{8192, 4096}));
-
-  // Gap control (exact boundary and saturating SIZE_MAX).
-  auto const bridged = kd::align_and_coalesce(disjoint, 4096, 4096);
-  ASSERT_EQ(bridged.size(), 1U);
-  EXPECT_EQ(bridged[0], (kx::ByteRange{0, 12'288}));
-  EXPECT_EQ(kd::align_and_coalesce(disjoint, 4096, 4095).size(), 2U);
-  auto const saturated_gap =
-    kd::align_and_coalesce(disjoint, 1, std::numeric_limits<std::size_t>::max());
-  ASSERT_EQ(saturated_gap.size(), 1U);
-  EXPECT_EQ(saturated_gap[0], (kx::ByteRange{100, 9000}));
-
-  // EOF cap drops ranges starting past EOF and clamps the trailing end.
-  auto const eof_capped = kd::align_and_coalesce(disjoint, 4096, 0, std::size_t{5000});
-  ASSERT_EQ(eof_capped.size(), 1U);
-  EXPECT_EQ(eof_capped[0], (kx::ByteRange{0, 4096}));
-
-  // Signed ranges: negative offsets and non-positive sizes dropped before sorting; INT64_MAX cap.
-  std::array<kd::SignedByteRange, 2> const neg_before_zero{
-    kd::SignedByteRange{-100, 200},
-    kd::SignedByteRange{0, 50},
-  };
-  auto const after_neg = kd::align_and_coalesce(neg_before_zero, 4096);
-  ASSERT_EQ(after_neg.size(), 1U);
-  EXPECT_EQ(after_neg[0], (kx::ByteRange{0, 4096}));
-
-  std::array<kd::SignedByteRange, 4> const all_bad{
-    kd::SignedByteRange{-100, 50},
-    kd::SignedByteRange{i64_min, i64_max},
-    kd::SignedByteRange{10, 0},
-    kd::SignedByteRange{20, -5},
-  };
-  EXPECT_TRUE(kd::align_and_coalesce(all_bad, 4096).empty());
-
-  std::array<kd::SignedByteRange, 3> const near_max{
-    kd::SignedByteRange{i64_max - 10, 100},
-    kd::SignedByteRange{0, i64_max},
-    kd::SignedByteRange{i64_max - 100, 50},
-  };
-  auto const clamped = kd::align_and_coalesce(near_max, 1);
-  ASSERT_EQ(clamped.size(), 1U);
-  EXPECT_EQ(clamped[0], (kx::ByteRange{0, max_end}));
 }
 
 // -------------------------------------------------------------------------------------------------

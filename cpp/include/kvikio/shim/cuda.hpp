@@ -119,7 +119,6 @@ class cudaAPI {
   decltype(cuEventRecord)* EventRecord{nullptr};
   decltype(cuEventQuery)* EventQuery{nullptr};
   decltype(cuLaunchHostFunc)* LaunchHostFunc{nullptr};
-  decltype(cuStreamWaitEvent)* StreamWaitEvent{nullptr};
   decltype(cuStreamQuery)* StreamQuery{nullptr};
   decltype(cuMemHostGetFlags)* MemHostGetFlags{nullptr};
   decltype(cuCtxSetCurrent)* CtxSetCurrent{nullptr};

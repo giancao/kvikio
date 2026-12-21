@@ -46,13 +46,10 @@
  *   after the call. Use `stdexec::let_value` when returning senders over local arrays.
  * - On local `io_uring`, single reads and scatter `batch_read()` ops up to 16 chunks (without
  *   `> 1 GiB` contiguous chunk-ready tracking) perform zero heap allocations across call, connect,
- *   stop subscription, start, and completion (including short-read resumption), except when
- *   `ReadOptions::stream == CU_STREAM_PER_THREAD`, whose stand-in stream bridge lazily initializes
- *   per-device CUDA stream/event pool entries under an internal lock on first use and peak
- *   concurrency growth (returning streams on completion is `noexcept` and allocation-free; named
- *   streams, `nullptr`, `CU_STREAM_LEGACY`, and host-only reads never touch this bridge). Wider
- *   scatter ops grow per-slot `iovec` storage once up to `IOV_MAX`; `> 1 GiB` contiguous slices
- *   with `on_chunk_ready` allocate one per-batch atomic counter array at call time.
+ *   stop subscription, start, and completion (including short-read resumption), with zero extra
+ *   threads or mutexes. Wider scatter ops grow per-slot `iovec` storage once up to `IOV_MAX`;
+ *   `> 1 GiB` contiguous slices with `on_chunk_ready` allocate one per-batch atomic counter array
+ *   at call time.
  *
  * @warning Inline callbacks (`set_value`, `set_error`, `set_stopped`, `ReadyChunkCallback`, and
  * inline continuations) run on a reactor worker thread or on the submitting thread (empty reads,
@@ -125,10 +122,13 @@ struct ReadOptions {
   DirectIoPolicy direct_io{DirectIoPolicy::AUTO};  ///< direct I/O vs page-cache policy
   GdsPolicy gds{GdsPolicy::AUTO};                  ///< GPUDirect Storage policy
   /// CUDA stream for device transfers (null = legacy default stream; ignored for host-only I/O).
-  /// Must remain valid and must not be in or change CUDA stream-capture state from
-  /// `Operation::start()` until terminal completion (streams in active or invalidated capture
-  /// state are rejected with `CudaError`). `CU_STREAM_PER_THREAD` binds on the `start()` thread;
-  /// pass an explicit stream across threads.
+  /// Device transfers operate on the target GPU's primary CUDA context; named streams must belong
+  /// to that primary context (mismatched/non-primary streams fail with
+  /// `CudaError(CUDA_ERROR_INVALID_CONTEXT)` via `set_error`).
+  /// `CU_STREAM_PER_THREAD` is not supported (throws `std::system_error(ENOTSUP)` synchronously;
+  /// pass an explicit `CUstream`). Must remain valid and must not be in or change CUDA
+  /// stream-capture state from `Operation::start()` until terminal completion (streams in active
+  /// or invalidated capture state are rejected with `CudaError`).
   CUstream stream{nullptr};
   /// Target GPU device ID (-1 resolves from the device pointer; ignored for host-only I/O).
   int device_id{-1};

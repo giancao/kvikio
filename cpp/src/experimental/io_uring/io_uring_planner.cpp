@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -47,72 +46,6 @@ namespace {
   return chunk.capacity >= padded ? padded : bytes;
 }
 
-void sort_and_coalesce_in_place(std::vector<ByteRange>& aligned, std::size_t max_gap)
-{
-  std::sort(aligned.begin(), aligned.end(), [](ByteRange const& lhs, ByteRange const& rhs) {
-    return lhs.offset < rhs.offset;
-  });
-  std::size_t write_idx = 0;
-  for (std::size_t read_idx = 0; read_idx < aligned.size(); ++read_idx) {
-    auto const next_start = aligned[read_idx].offset;
-    auto const next_end   = aligned[read_idx].offset + aligned[read_idx].size;
-    if (write_idx > 0) {
-      auto& current      = aligned[write_idx - 1];
-      auto const cur_end = current.offset + current.size;
-      if (next_start <= saturating_add(cur_end, max_gap)) {
-        auto const merged_end = std::max(cur_end, next_end);
-        current.size          = merged_end - current.offset;
-        continue;
-      }
-    }
-    aligned[write_idx++] = aligned[read_idx];
-  }
-  aligned.resize(write_idx);
-}
-
-[[nodiscard]] std::size_t compute_end_cap(std::optional<std::size_t> file_size,
-                                          std::size_t alignment) noexcept
-{
-  if (!file_size.has_value()) { return max_file_range_end; }
-  return std::min(align_up(*file_size, alignment), max_file_range_end);
-}
-
-[[nodiscard]] std::optional<ByteRange> normalize_range(ByteRange range) noexcept
-{
-  if (range.size == 0 || range.offset >= max_file_range_end) { return std::nullopt; }
-  return range;
-}
-
-[[nodiscard]] std::optional<ByteRange> normalize_range(SignedByteRange range) noexcept
-{
-  if (range.offset < 0 || range.size <= 0) { return std::nullopt; }
-  return normalize_range(
-    ByteRange{static_cast<std::size_t>(range.offset), static_cast<std::size_t>(range.size)});
-}
-
-template <class Range>
-[[nodiscard]] std::vector<ByteRange> align_and_coalesce_impl(std::span<Range const> ranges,
-                                                             std::size_t alignment,
-                                                             std::size_t max_gap,
-                                                             std::optional<std::size_t> file_size)
-{
-  auto const end_cap = compute_end_cap(file_size, alignment);
-  std::vector<ByteRange> aligned;
-  aligned.reserve(ranges.size());
-  for (auto const& raw : ranges) {
-    auto const range = normalize_range(raw);
-    if (!range.has_value()) { continue; }
-    auto const begin = align_down(range->offset, alignment);
-    if (begin >= end_cap) { continue; }
-    auto const clamped_end =
-      std::min(saturating_add(range->offset, range->size), max_file_range_end);
-    auto const end = std::min(align_up(clamped_end, alignment), end_cap);
-    if (end > begin) { aligned.push_back(ByteRange{begin, end - begin}); }
-  }
-  sort_and_coalesce_in_place(aligned, max_gap);
-  return aligned;
-}
-
 }  // namespace
 
 ByteRange align_to_physical(ByteRange logical,
@@ -128,39 +61,10 @@ ByteRange align_to_physical(ByteRange logical,
   return end > begin ? ByteRange{begin, end - begin} : ByteRange{begin, 0};
 }
 
-ByteRange align_to_physical(SignedByteRange logical,
-                            std::size_t file_size,
-                            std::size_t alignment) noexcept
-{
-  if (logical.offset < 0 || logical.size <= 0) { return {0, 0}; }
-  return align_to_physical(
-    ByteRange{static_cast<std::size_t>(logical.offset), static_cast<std::size_t>(logical.size)},
-    file_size,
-    alignment);
-}
-
-std::vector<ByteRange> align_and_coalesce(std::span<ByteRange const> ranges,
-                                          std::size_t alignment,
-                                          std::size_t max_gap,
-                                          std::optional<std::size_t> file_size)
-{
-  return align_and_coalesce_impl(ranges, alignment, max_gap, file_size);
-}
-
-std::vector<ByteRange> align_and_coalesce(std::span<SignedByteRange const> ranges,
-                                          std::size_t alignment,
-                                          std::size_t max_gap,
-                                          std::optional<std::size_t> file_size)
-{
-  return align_and_coalesce_impl(ranges, alignment, max_gap, file_size);
-}
-
 PlanStep plan_next_op_into(RequestNode& node,
                            IoUringOp& out,
                            bool use_direct_io,
-                           std::size_t backlog_bytes,
-                           std::size_t max_bytes,
-                           std::size_t max_chunk_end)
+                           std::size_t backlog_bytes)
 {
   assert(!node.empty());
   auto const* const file = dynamic_cast<LocalFile const*>(node.object());
@@ -181,8 +85,7 @@ PlanStep plan_next_op_into(RequestNode& node,
 
     auto const end_byte  = slice.range.size;
     auto const remaining = end_byte - node.byte_cursor;
-    assert(max_bytes > 0);
-    auto const bytes = std::min({max_read_sqe_bytes, remaining, max_bytes});
+    auto const bytes     = std::min(max_read_sqe_bytes, remaining);
     ByteRange const physical{slice.range.offset + node.byte_cursor, bytes};
     iovec const buffer{base + node.byte_cursor, bytes};
     bool const direct =
@@ -209,7 +112,7 @@ PlanStep plan_next_op_into(RequestNode& node,
 
   auto const target     = std::clamp(backlog_bytes, min_dynamic_io_size, max_dynamic_io_size);
   auto const max_iovecs = static_cast<std::size_t>(IOV_MAX);
-  auto const chunk_end  = std::min(slice.host_chunks.size(), max_chunk_end);
+  auto const chunk_end  = slice.host_chunks.size();
 
   std::size_t const first_chunk = node.chunk_cursor;
   assert(chunk_end > first_chunk);

@@ -20,7 +20,6 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <system_error>
@@ -29,11 +28,8 @@
 
 #include <cuda.h>
 
-#include <kvikio/detail/utils.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/experimental/io_types.hpp>
-#include <kvikio/logger.hpp>
-#include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
 #include "experimental/io_uring/host_staging.hpp"
@@ -77,69 +73,6 @@ namespace {
 }
 
 }  // namespace
-
-struct IoUringTransport::PerDeviceStreamBridge {
-  explicit PerDeviceStreamBridge(int target_device_id) : device_id{target_device_id}
-  {
-    auto& cuda = kvikio::cudaAPI::instance();
-    if (auto const rc = cuda.Init(0); rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuInit failed for per-thread stream bridge");
-    }
-    if (auto const rc = cuda.DeviceGet(&device, target_device_id); rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuDeviceGet failed for per-thread stream bridge");
-    }
-    if (auto const rc = cuda.DevicePrimaryCtxRetain(&primary_ctx, device); rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuDevicePrimaryCtxRetain failed for per-thread stream bridge");
-    }
-    bool release_ctx = true;
-    kvikio::detail::ScopeExit release_guard([&]() noexcept {
-      if (release_ctx) { (void)cuda.DevicePrimaryCtxRelease(device); }
-    });
-    bool destroy_event = true;
-    kvikio::detail::ScopeExit event_guard([&]() noexcept {
-      if (destroy_event && ordering_event != nullptr) {
-        (void)cuda.EventDestroy(std::exchange(ordering_event, nullptr));
-      }
-    });
-
-    ScopedCudaContextPush ctx_push{cuda, primary_ctx, "for per-thread stream bridge"};
-    if (auto const rc = cuda.EventCreate(&ordering_event, CU_EVENT_DISABLE_TIMING);
-        rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuEventCreate failed for per-thread stream bridge");
-    }
-    ctx_push.restore();
-    destroy_event = false;
-    release_ctx   = false;
-  }
-
-  ~PerDeviceStreamBridge() noexcept
-  {
-    if (primary_ctx == nullptr) { return; }
-    try {
-      auto& cuda = kvikio::cudaAPI::instance();
-      ScopedCudaContextPush const ctx_push{ScopedCudaContextPush::BestEffortTag{},
-                                           cuda,
-                                           primary_ctx,
-                                           /*release_primary=*/true,
-                                           device};
-      for (CUstream const stream : all_streams) {
-        if (stream != nullptr) { (void)cuda.StreamDestroy(stream); }
-      }
-      if (ordering_event != nullptr) { (void)cuda.EventDestroy(ordering_event); }
-    } catch (...) {
-    }
-  }
-
-  PerDeviceStreamBridge(PerDeviceStreamBridge const&)            = delete;
-  PerDeviceStreamBridge& operator=(PerDeviceStreamBridge const&) = delete;
-
-  int device_id{-1};
-  CUdevice device{0};
-  CUcontext primary_ctx{nullptr};
-  CUevent ordering_event{nullptr};
-  std::vector<CUstream> free_streams;
-  std::vector<CUstream> all_streams;
-};
 
 std::string io_uring_probe_error_hint(int errc)
 {
@@ -297,7 +230,6 @@ IoUringTransport::~IoUringTransport()
   _reactors.clear();
   _all_read_reactors.clear();
   _staged_read_reactors.clear();
-  _ptds_bridges.clear();
 }
 
 bool IoUringTransport::accepts(ObjectImpl const& object) const noexcept
@@ -316,211 +248,6 @@ bool IoUringTransport::supports_device_reads(int device_id) const noexcept
     }
   }
   return false;
-}
-
-IoUringTransport::PerDeviceStreamBridge& IoUringTransport::bridge_for_device_locked(int device_id)
-{
-  for (auto const& bridge : _ptds_bridges) {
-    if (bridge->device_id == device_id) { return *bridge; }
-  }
-  _ptds_bridges.push_back(std::make_unique<PerDeviceStreamBridge>(device_id));
-  return *_ptds_bridges.back();
-}
-
-CUstream IoUringTransport::acquire_per_thread_stream(int device_id)
-{
-  if (device_id < 0) { throw_invalid("per-thread stream bridging requires a non-negative device"); }
-  auto& cuda = kvikio::cudaAPI::instance();
-
-  std::lock_guard lock(_bridge_mutex);
-  CUcontext current_ctx{nullptr};
-  auto cur_rc = cuda.CtxGetCurrent(&current_ctx);
-  if (cur_rc == CUDA_ERROR_NOT_INITIALIZED) {
-    if (auto const init_rc = cuda.Init(0); init_rc != CUDA_SUCCESS) {
-      throw CudaError(init_rc, "cuInit failed while bridging per-thread stream");
-    }
-    cur_rc = cuda.CtxGetCurrent(&current_ctx);
-  }
-  if (cur_rc != CUDA_SUCCESS) {
-    throw CudaError(cur_rc, "cuCtxGetCurrent failed while bridging per-thread stream");
-  }
-
-  PerDeviceStreamBridge* existing_bridge = nullptr;
-  for (auto const& entry : _ptds_bridges) {
-    if (entry->device_id == device_id) {
-      existing_bridge = entry.get();
-      break;
-    }
-  }
-
-  CUdevice target_dev{0};
-  if (existing_bridge != nullptr) {
-    target_dev = existing_bridge->device;
-  } else if (auto const rc = cuda.DeviceGet(&target_dev, device_id); rc != CUDA_SUCCESS) {
-    throw CudaError(rc, "cuDeviceGet failed while checking per-thread stream capture");
-  }
-
-  bool current_on_target_device = false;
-  if (current_ctx != nullptr) {
-    CUdevice current_dev{0};
-    if (auto const rc = cuda.CtxGetDevice(&current_dev); rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuCtxGetDevice failed while bridging per-thread stream");
-    }
-    current_on_target_device = (current_dev == target_dev);
-  }
-
-  // Reject capturing or invalidated `CU_STREAM_PER_THREAD` on `device_id` before creating any
-  // bridge event or borrowing any surrogate stream (in `current_ctx` when it belongs to
-  // `device_id`, or in a temporary primary-context push before first-time bridge construction).
-  if (current_on_target_device) {
-    if (auto const cap_rc = check_stream_not_capturing(cuda, CU_STREAM_PER_THREAD);
-        cap_rc != CUDA_SUCCESS) {
-      throw CudaError(cap_rc, "cuStreamIsCapturing rejected per-thread default stream");
-    }
-  } else if (existing_bridge == nullptr) {
-    CUcontext primary_ctx{nullptr};
-    if (auto const rc = cuda.DevicePrimaryCtxRetain(&primary_ctx, target_dev); rc != CUDA_SUCCESS) {
-      throw CudaError(rc,
-                      "cuDevicePrimaryCtxRetain failed while checking per-thread stream capture");
-    }
-    ScopedCudaContextPush check_push{cuda,
-                                     primary_ctx,
-                                     "while checking per-thread stream capture",
-                                     /*release_primary=*/true,
-                                     target_dev};
-    if (auto const cap_rc = check_stream_not_capturing(cuda, CU_STREAM_PER_THREAD);
-        cap_rc != CUDA_SUCCESS) {
-      throw CudaError(cap_rc, "cuStreamIsCapturing rejected per-thread default stream");
-    }
-    check_push.restore();
-  }
-
-  auto& bridge =
-    existing_bridge != nullptr ? *existing_bridge : bridge_for_device_locked(device_id);
-
-  // When the caller thread has a non-primary CUDA context active on `device_id`, its prior
-  // `CU_STREAM_PER_THREAD` work lives in `current_ctx`, NOT `bridge.primary_ctx`. Create a
-  // short-lived ordering event in `current_ctx`, record it on `CU_STREAM_PER_THREAD`, wait on it
-  // from `stand_in` in `bridge.primary_ctx`, and destroy the event before `start()` returns so
-  // `PerDeviceStreamBridge` never retains or probes any caller-owned non-primary `CUcontext`.
-  // Per CUDA Driver API semantics, destroying an event after `cuStreamWaitEvent` has queued the
-  // wait is safe; CUDA retains an internal reference until the wait completes.
-  CUevent ephemeral_caller_event{nullptr};
-  // Declared before `ctx_push` so stack unwind restores `current_ctx` before destroying the
-  // ephemeral caller-context event.
-  kvikio::detail::ScopeExit destroy_ephemeral_event([&]() noexcept {
-    if (ephemeral_caller_event != nullptr) {
-      (void)cuda.EventDestroy(std::exchange(ephemeral_caller_event, nullptr));
-    }
-  });
-  if (current_on_target_device && current_ctx != bridge.primary_ctx) {
-    if (auto const rc = cuda.EventCreate(&ephemeral_caller_event, CU_EVENT_DISABLE_TIMING);
-        rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuEventCreate failed in caller context for per-thread stream bridge");
-    }
-    if (auto const rc = cuda.EventRecord(ephemeral_caller_event, CU_STREAM_PER_THREAD);
-        rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuEventRecord(CU_STREAM_PER_THREAD) failed in caller context");
-    }
-  }
-
-  ScopedCudaContextPush ctx_push{cuda, bridge.primary_ctx, "while bridging per-thread stream"};
-
-  // When recording on `bridge.primary_ctx`'s `CU_STREAM_PER_THREAD` on an already-warmed bridge
-  // (no active caller context, or caller context on a different GPU), verify capture state in
-  // `bridge.primary_ctx` before borrowing/creating a surrogate stream or recording
-  // `ordering_event`.
-  if (!current_on_target_device && existing_bridge != nullptr) {
-    if (auto const cap_rc = check_stream_not_capturing(cuda, CU_STREAM_PER_THREAD);
-        cap_rc != CUDA_SUCCESS) {
-      throw CudaError(cap_rc, "cuStreamIsCapturing rejected per-thread default stream");
-    }
-  }
-
-  auto const evict_from_all = [&bridge, &cuda](CUstream s, bool destroy) noexcept {
-    auto const it = std::find(bridge.all_streams.begin(), bridge.all_streams.end(), s);
-    if (it != bridge.all_streams.end()) {
-      *it = bridge.all_streams.back();
-      bridge.all_streams.pop_back();
-    }
-    if (destroy && s != nullptr) { (void)cuda.StreamDestroy(s); }
-  };
-
-  // Only recycle a stand-in stream once all prior work (including any earlier thread's PTDS wait
-  // event after a cancelled or failed start) has drained, avoiding false cross-thread
-  // serialization. Evict any poisoned stand-in stream so later callers do not get stuck on it.
-  CUstream stand_in{nullptr};
-  for (std::size_t i = bridge.free_streams.size(); i > 0; --i) {
-    CUstream const candidate = bridge.free_streams[i - 1];
-    auto const rc            = cuda.StreamQuery(candidate);
-    if (rc == CUDA_SUCCESS) {
-      stand_in                   = candidate;
-      bridge.free_streams[i - 1] = bridge.free_streams.back();
-      bridge.free_streams.pop_back();
-      break;
-    }
-    if (rc != CUDA_ERROR_NOT_READY) {
-      bridge.free_streams[i - 1] = bridge.free_streams.back();
-      bridge.free_streams.pop_back();
-      evict_from_all(candidate, /*destroy=*/rc != CUDA_ERROR_DEINITIALIZED);
-      throw CudaError(rc, "cuStreamQuery failed for per-thread stream bridge");
-    }
-  }
-  if (stand_in == nullptr) {
-    // Pre-reserve so `release_per_thread_stream()` is guaranteed zero-allocation and `noexcept`.
-    bridge.free_streams.reserve(bridge.all_streams.size() + 1);
-    bridge.all_streams.reserve(bridge.all_streams.size() + 1);
-    if (auto const rc = cuda.StreamCreate(&stand_in, CU_STREAM_NON_BLOCKING); rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuStreamCreate failed for per-thread stream bridge");
-    }
-    bridge.all_streams.push_back(stand_in);
-  }
-
-  bool return_on_error  = true;
-  bool evict_on_error   = false;
-  bool destroy_on_evict = false;
-  kvikio::detail::ScopeExit return_stream([&]() noexcept {
-    if (!return_on_error) { return; }
-    if (evict_on_error) {
-      evict_from_all(stand_in, /*destroy=*/destroy_on_evict);
-    } else {
-      bridge.free_streams.push_back(stand_in);
-    }
-  });
-  CUevent const wait_event =
-    ephemeral_caller_event != nullptr ? ephemeral_caller_event : bridge.ordering_event;
-  if (ephemeral_caller_event == nullptr) {
-    // A stream waits on the event state as recorded when `cuStreamWaitEvent` is queued, so
-    // `ordering_event` is safe to re-record by the next caller as soon as both calls return.
-    if (auto const rc = cuda.EventRecord(bridge.ordering_event, CU_STREAM_PER_THREAD);
-        rc != CUDA_SUCCESS) {
-      throw CudaError(rc, "cuEventRecord(CU_STREAM_PER_THREAD) failed");
-    }
-  }
-  if (auto const wait_rc = cuda.StreamWaitEvent(stand_in, wait_event, 0); wait_rc != CUDA_SUCCESS) {
-    evict_on_error   = true;
-    destroy_on_evict = (wait_rc != CUDA_ERROR_DEINITIALIZED);
-    throw CudaError(wait_rc, "cuStreamWaitEvent failed for per-thread stream bridge");
-  }
-  ctx_push.restore();
-  if (ephemeral_caller_event != nullptr) {
-    (void)cuda.EventDestroy(std::exchange(ephemeral_caller_event, nullptr));
-  }
-  return_on_error = false;
-  return stand_in;
-}
-
-void IoUringTransport::release_per_thread_stream(int device_id, CUstream stream) noexcept
-{
-  if (stream == nullptr) { return; }
-  std::lock_guard lock(_bridge_mutex);
-  for (auto const& bridge : _ptds_bridges) {
-    if (bridge->device_id == device_id) {
-      assert(bridge->free_streams.size() < bridge->free_streams.capacity());
-      bridge->free_streams.push_back(stream);
-      return;
-    }
-  }
 }
 
 std::shared_ptr<ObjectImpl const> IoUringTransport::open(std::string_view path,
@@ -655,8 +382,6 @@ void IoUringTransport::submit(RequestCore& owner,
   }
   assert(first < last);
 
-  CUcontext const legacy_ctx = owner.request_legacy_ctx();
-
   if (ranked_size == 1 || non_empty_slices == 1) {
     auto* const reactor = pool[(start + ranked[0].second) % count];
     inline_nodes[0].init(owner,
@@ -669,8 +394,7 @@ void IoUringTransport::submit(RequestCore& owner,
                          non_empty_slices,
                          priority,
                          device_id,
-                         stream,
-                         legacy_ctx);
+                         stream);
     owner.set_initial_tasks(1);
     reactor->enqueue(&inline_nodes[0]);
     return;
@@ -720,8 +444,7 @@ void IoUringTransport::submit(RequestCore& owner,
                        best_left_count,
                        priority,
                        device_id,
-                       stream,
-                       legacy_ctx);
+                       stream);
   inline_nodes[1].init(owner,
                        object,
                        observer,
@@ -732,8 +455,7 @@ void IoUringTransport::submit(RequestCore& owner,
                        non_empty_slices - best_left_count,
                        priority,
                        device_id,
-                       stream,
-                       legacy_ctx);
+                       stream);
   // Publish both credits before enqueueing either node so reactor0 completing early cannot
   // destroy `Operation` while reactor1's node is still being enqueued.
   owner.set_initial_tasks(2);

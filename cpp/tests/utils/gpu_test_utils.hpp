@@ -9,13 +9,13 @@
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -23,8 +23,6 @@
 #include <vector>
 
 #include <cuda.h>
-
-#include <stdexec/execution.hpp>
 
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/shim/cuda.hpp>
@@ -34,18 +32,32 @@
 
 namespace kvikio::test {
 
-/// Returns true iff a CUDA driver and at least one CUDA device are available at runtime.
-[[nodiscard]] inline bool has_cuda_gpu() noexcept
+/// Returns the number of available CUDA GPUs, or 0 if no CUDA driver/device is available.
+[[nodiscard]] inline int cuda_gpu_count() noexcept
 {
-  if (!kvikio::is_cuda_available()) { return false; }
+  if (!kvikio::is_cuda_available()) { return 0; }
   try {
     auto& cuda = kvikio::cudaAPI::instance();
-    if (cuda.Init == nullptr || cuda.Init(0) != CUDA_SUCCESS) { return false; }
+    if (cuda.Init == nullptr || cuda.Init(0) != CUDA_SUCCESS) { return 0; }
     int count = 0;
-    return cuda.DeviceGetCount(&count) == CUDA_SUCCESS && count > 0;
+    return (cuda.DeviceGetCount(&count) == CUDA_SUCCESS && count > 0) ? count : 0;
   } catch (...) {
-    return false;
+    return 0;
   }
+}
+
+[[nodiscard]] inline bool has_cuda_gpu() noexcept { return cuda_gpu_count() > 0; }
+
+template <class Pred>
+[[nodiscard]] inline bool wait_until(Pred&& pred,
+                                     std::chrono::milliseconds timeout = std::chrono::seconds{5})
+{
+  auto const deadline = std::chrono::steady_clock::now() + timeout;
+  while (!pred()) {
+    if (std::chrono::steady_clock::now() >= deadline) { return false; }
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  return true;
 }
 
 /// Retains and pushes a device's primary CUDA context onto the calling thread; pops & releases on
@@ -58,8 +70,9 @@ struct ScopedPrimaryContext {
   explicit ScopedPrimaryContext(int device_id = 0)
   {
     auto& cuda = kvikio::cudaAPI::instance();
-    if (cuda.Init(0) != CUDA_SUCCESS) { return; }
-    if (cuda.DeviceGet(&device, device_id) != CUDA_SUCCESS) { return; }
+    if (cuda.Init(0) != CUDA_SUCCESS || cuda.DeviceGet(&device, device_id) != CUDA_SUCCESS) {
+      return;
+    }
     if (cuda.DevicePrimaryCtxRetain(&ctx, device) != CUDA_SUCCESS) {
       ctx = nullptr;
       return;
@@ -147,30 +160,52 @@ struct ScopedStream {
   ScopedStream& operator=(ScopedStream const&) = delete;
 };
 
-/// RAII GPU device allocation loaded via `dlopen("libcuda.so.1")` so experimental I/O tests never
-/// require a link-time `libcuda` or `libcudart` dependency.
+/// Dynamically resolved CUDA Driver API helpers not in `cudaAPI` (keeps tests free of direct
+/// `libcuda` / `libcudart` link dependencies).
+struct DynamicCudaFns {
+  decltype(cuMemAlloc)* mem_alloc{nullptr};
+  decltype(cuMemFree)* mem_free{nullptr};
+  decltype(cuMemsetD8Async)* memset_d8_async{nullptr};
+  decltype(cuStreamBeginCapture)* begin_capture{nullptr};
+  decltype(cuStreamEndCapture)* end_capture{nullptr};
+  decltype(cuGraphDestroy)* graph_destroy{nullptr};
+
+  static DynamicCudaFns const& instance()
+  {
+    static DynamicCudaFns const fns = [] {
+      void* const lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+      if (lib == nullptr) { throw std::runtime_error("failed to dlopen libcuda.so.1"); }
+      auto load = [lib]<class Fn>(Fn& out, char const* name) {
+        out = reinterpret_cast<Fn>(::dlsym(lib, name));
+        if (out == nullptr) { throw std::runtime_error(std::string{"missing symbol: "} + name); }
+      };
+      DynamicCudaFns out;
+      load(out.mem_alloc, KVIKIO_STRINGIFY(cuMemAlloc));
+      load(out.mem_free, KVIKIO_STRINGIFY(cuMemFree));
+      load(out.memset_d8_async, KVIKIO_STRINGIFY(cuMemsetD8Async));
+      load(out.begin_capture, KVIKIO_STRINGIFY(cuStreamBeginCapture));
+      load(out.end_capture, KVIKIO_STRINGIFY(cuStreamEndCapture));
+      load(out.graph_destroy, KVIKIO_STRINGIFY(cuGraphDestroy));
+      return out;
+    }();
+    return fns;
+  }
+};
+
 struct ScopedDeviceBuffer {
   CUdeviceptr ptr{0};
-  decltype(cuMemFree)* free_fn{nullptr};
 
   explicit ScopedDeviceBuffer(std::size_t bytes)
   {
-    void* const lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (lib == nullptr) { throw std::runtime_error("failed to dlopen libcuda.so.1"); }
-    auto* const alloc_fn =
-      reinterpret_cast<decltype(cuMemAlloc)*>(::dlsym(lib, KVIKIO_STRINGIFY(cuMemAlloc)));
-    free_fn = reinterpret_cast<decltype(cuMemFree)*>(::dlsym(lib, KVIKIO_STRINGIFY(cuMemFree)));
-    if (alloc_fn == nullptr || free_fn == nullptr) {
-      throw std::runtime_error("failed to resolve cuMemAlloc/cuMemFree from libcuda.so.1");
-    }
-    if (auto const rc = alloc_fn(&ptr, bytes == 0 ? 1 : bytes); rc != CUDA_SUCCESS) {
+    if (auto const rc = DynamicCudaFns::instance().mem_alloc(&ptr, bytes == 0 ? 1 : bytes);
+        rc != CUDA_SUCCESS) {
       throw kvikio::experimental::CudaError(rc, "cuMemAlloc failed in test");
     }
   }
 
   ~ScopedDeviceBuffer() noexcept
   {
-    if (ptr != 0 && free_fn != nullptr) { (void)free_fn(ptr); }
+    if (ptr != 0) { (void)DynamicCudaFns::instance().mem_free(ptr); }
   }
 
   ScopedDeviceBuffer(ScopedDeviceBuffer const&)            = delete;
@@ -179,14 +214,17 @@ struct ScopedDeviceBuffer {
   [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(ptr); }
 };
 
-/// Portable CUDA page-locked host buffer (`CU_MEMHOSTALLOC_PORTABLE`).
+/// CUDA page-locked host buffer (portable by default).
 class ScopedPinnedBuffer {
  public:
-  explicit ScopedPinnedBuffer(std::size_t bytes, std::uint8_t fill = 0xEE) : _size{bytes}
+  explicit ScopedPinnedBuffer(std::size_t bytes,
+                              std::uint8_t fill  = 0xEE,
+                              unsigned int flags = CU_MEMHOSTALLOC_PORTABLE)
+    : _size{bytes}
   {
     void* ptr{nullptr};
-    if (auto const rc = kvikio::cudaAPI::instance().MemHostAlloc(
-          &ptr, bytes == 0 ? 1 : bytes, CU_MEMHOSTALLOC_PORTABLE);
+    if (auto const rc =
+          kvikio::cudaAPI::instance().MemHostAlloc(&ptr, bytes == 0 ? 1 : bytes, flags);
         rc != CUDA_SUCCESS) {
       throw kvikio::experimental::CudaError(rc, "cuMemHostAlloc failed in test");
     }
@@ -204,18 +242,43 @@ class ScopedPinnedBuffer {
 
   [[nodiscard]] std::uint8_t* data() const noexcept { return _data; }
   [[nodiscard]] std::size_t size() const noexcept { return _size; }
+  [[nodiscard]] bool all(std::uint8_t value) const noexcept
+  {
+    return std::all_of(_data, _data + _size, [value](std::uint8_t b) { return b == value; });
+  }
 
  private:
   std::size_t _size{0};
   std::uint8_t* _data{nullptr};
 };
 
+/// Portable pinned slab split into 4 KiB-aligned external staging blocks.
+struct ExternalStagingSlab {
+  std::shared_ptr<ScopedPinnedBuffer> owner;
+  std::vector<void*> blocks;
+  std::size_t block_bytes{0};
+
+  ExternalStagingSlab(std::size_t num_blocks, std::size_t blk_bytes)
+    : owner{std::make_shared<ScopedPinnedBuffer>(num_blocks * blk_bytes, 0x00)},
+      block_bytes{blk_bytes}
+  {
+    blocks.reserve(num_blocks);
+    for (std::size_t i = 0; i < num_blocks; ++i) {
+      blocks.push_back(owner->data() + i * blk_bytes);
+    }
+  }
+
+  [[nodiscard]] kvikio::experimental::HostStagingOptions options() const
+  {
+    kvikio::experimental::HostStagingOptions opts;
+    opts.block_bytes  = block_bytes;
+    opts.blocks       = blocks;
+    opts.blocks_owner = owner;
+    return opts;
+  }
+};
+
 /// Deterministic stream gate built on `cuLaunchHostFunc`.
-///
-/// Tracks `_armed` (set true BEFORE `cuLaunchHostFunc`, reset false ONLY if `cuLaunchHostFunc`
-/// itself fails), `_entered`, `_released`, and `_exited`. `~StreamGate()` ALWAYS sets `_released`,
-/// notifies the CV, and waits until `!_armed || _exited`, so a queued callback behind delayed
-/// stream work can never use-after-free `this`.
 class StreamGate {
  public:
   StreamGate()                             = default;
@@ -229,8 +292,8 @@ class StreamGate {
       assert(!_armed && "StreamGate cannot be armed twice");
       _armed = true;
     }
-    auto const rc = kvikio::cudaAPI::instance().LaunchHostFunc(stream, &host_callback, this);
-    if (rc != CUDA_SUCCESS) {
+    if (auto const rc = kvikio::cudaAPI::instance().LaunchHostFunc(stream, &host_callback, this);
+        rc != CUDA_SUCCESS) {
       {
         std::lock_guard lock(_mutex);
         _armed = false;
@@ -283,9 +346,6 @@ class StreamGate {
   bool _exited{false};
 };
 
-/// RAII helper for CUDA stream capture (`cuStreamBeginCapture` / `cuStreamEndCapture` /
-/// `cuGraphDestroy`) resolved dynamically via `dlopen("libcuda.so.1")` so tests stay free of a
-/// direct `libcuda` link dependency. Ends any still-active capture best-effort on scope exit.
 class ScopedStreamCapture {
  public:
   ScopedStreamCapture()                                      = default;
@@ -300,8 +360,7 @@ class ScopedStreamCapture {
   [[nodiscard]] CUresult begin(CUstream stream,
                                CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED)
   {
-    auto const& fns = load_fns();
-    auto const rc   = fns.begin_capture(stream, mode);
+    auto const rc = DynamicCudaFns::instance().begin_capture(stream, mode);
     if (rc == CUDA_SUCCESS) {
       _stream = stream;
       _active = true;
@@ -314,432 +373,77 @@ class ScopedStreamCapture {
     if (!_active) { return CUDA_SUCCESS; }
     _active = false;
     try {
-      auto const& fns = load_fns();
       CUgraph graph{nullptr};
-      auto const rc = fns.end_capture(_stream, &graph);
-      if (graph != nullptr) { (void)fns.graph_destroy(graph); }
+      auto const rc = DynamicCudaFns::instance().end_capture(_stream, &graph);
+      if (graph != nullptr) { (void)DynamicCudaFns::instance().graph_destroy(graph); }
       return rc;
     } catch (...) {
       return CUDA_ERROR_UNKNOWN;
     }
   }
 
-  [[nodiscard]] bool active() const noexcept { return _active; }
-
  private:
-  struct Fns {
-    decltype(cuStreamBeginCapture)* begin_capture{nullptr};
-    decltype(cuStreamEndCapture)* end_capture{nullptr};
-    decltype(cuGraphDestroy)* graph_destroy{nullptr};
-  };
-
-  static Fns const& load_fns()
-  {
-    static Fns const fns = [] {
-      void* const lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-      if (lib == nullptr) { throw std::runtime_error("failed to dlopen libcuda.so.1"); }
-      Fns out;
-      out.begin_capture = reinterpret_cast<decltype(cuStreamBeginCapture)*>(
-        ::dlsym(lib, KVIKIO_STRINGIFY(cuStreamBeginCapture)));
-      out.end_capture = reinterpret_cast<decltype(cuStreamEndCapture)*>(
-        ::dlsym(lib, KVIKIO_STRINGIFY(cuStreamEndCapture)));
-      out.graph_destroy =
-        reinterpret_cast<decltype(cuGraphDestroy)*>(::dlsym(lib, KVIKIO_STRINGIFY(cuGraphDestroy)));
-      if (out.begin_capture == nullptr || out.end_capture == nullptr ||
-          out.graph_destroy == nullptr) {
-        throw std::runtime_error("failed to resolve CUDA stream capture symbols from libcuda.so.1");
-      }
-      return out;
-    }();
-    return fns;
-  }
-
   CUstream _stream{nullptr};
   bool _active{false};
 };
 
-/// Enqueue an asynchronous device memset onto @p stream via `cuMemsetD8Async` (zero host temp
-/// allocations, never synchronizes @p stream, no `libcudart` link dependency).
-inline void fill_device_async(void* dst, std::uint8_t value, std::size_t bytes, CUstream stream)
+inline void fill_device_async(void* dst, std::size_t bytes, std::uint8_t value, CUstream stream)
 {
   if (bytes == 0) { return; }
-  void* const lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-  if (lib == nullptr) { throw std::runtime_error("failed to dlopen libcuda.so.1"); }
-  auto* const memset_fn =
-    reinterpret_cast<decltype(cuMemsetD8Async)*>(::dlsym(lib, KVIKIO_STRINGIFY(cuMemsetD8Async)));
-  if (memset_fn == nullptr) {
-    throw std::runtime_error("failed to resolve cuMemsetD8Async from libcuda.so.1");
-  }
-  if (auto const rc = memset_fn(reinterpret_cast<CUdeviceptr>(dst), value, bytes, stream);
+  if (auto const rc = DynamicCudaFns::instance().memset_d8_async(
+        reinterpret_cast<CUdeviceptr>(dst), value, bytes, stream);
       rc != CUDA_SUCCESS) {
     throw kvikio::experimental::CudaError(rc, "cuMemsetD8Async failed in test");
   }
 }
 
-/// Synchronously fill device memory with @p value.
-inline void fill_device_sync(void* dst, std::uint8_t value, std::size_t bytes)
+inline void fill_device_sync(void* dst, std::size_t bytes, std::uint8_t value)
 {
-  if (bytes == 0) { return; }
-  fill_device_async(dst, value, bytes, nullptr);
-  if (auto const rc = kvikio::cudaAPI::instance().StreamSynchronize(nullptr); rc != CUDA_SUCCESS) {
+  ScopedStream s;
+  fill_device_async(dst, bytes, value, s.stream);
+  if (auto const rc = kvikio::cudaAPI::instance().StreamSynchronize(s.stream); rc != CUDA_SUCCESS) {
     throw kvikio::experimental::CudaError(rc, "cuStreamSynchronize failed in fill_device_sync");
   }
 }
 
-/// Copy device memory back to a host vector, synchronized on @p stream.
 [[nodiscard]] inline std::vector<std::uint8_t> copy_device_to_host(void const* src,
                                                                    std::size_t bytes,
                                                                    CUstream stream = nullptr)
 {
   std::vector<std::uint8_t> out(bytes, 0xCC);
   if (bytes == 0) { return out; }
+  ScopedPinnedBuffer pinned{bytes, 0xCC};
   auto& cuda = kvikio::cudaAPI::instance();
   if (auto const rc =
-        cuda.MemcpyDtoHAsync(out.data(), reinterpret_cast<CUdeviceptr>(src), bytes, stream);
+        cuda.MemcpyDtoHAsync(pinned.data(), reinterpret_cast<CUdeviceptr>(src), bytes, stream);
       rc != CUDA_SUCCESS) {
     throw kvikio::experimental::CudaError(rc, "cuMemcpyDtoHAsync failed in test");
   }
   if (auto const rc = cuda.StreamSynchronize(stream); rc != CUDA_SUCCESS) {
     throw kvikio::experimental::CudaError(rc, "cuStreamSynchronize failed in test");
   }
+  std::copy_n(pinned.data(), bytes, out.data());
   return out;
 }
 
-/// Extract the `CUresult` from an exception_ptr holding `kvikio::experimental::CudaError`.
-[[nodiscard]] inline std::optional<CUresult> extract_cuda_error(
-  std::exception_ptr const& ep) noexcept
+/// Copy device bytes on a fresh non-blocking stream without syncing the caller's H2D stream.
+[[nodiscard]] inline std::vector<std::uint8_t> copy_device_elsewhere(void const* src,
+                                                                     std::size_t bytes)
 {
-  if (ep == nullptr) { return std::nullopt; }
+  ScopedStream verify_stream;
+  return copy_device_to_host(src, bytes, verify_stream.stream);
+}
+
+[[nodiscard]] inline std::optional<CUresult> extract_cuda_error(std::exception_ptr e) noexcept
+{
+  if (e == nullptr) { return std::nullopt; }
   try {
-    std::rethrow_exception(ep);
-  } catch (kvikio::experimental::CudaError const& e) {
-    return e.code();
+    std::rethrow_exception(e);
+  } catch (kvikio::experimental::CudaError const& ce) {
+    return ce.code();
   } catch (...) {
     return std::nullopt;
   }
 }
-
-/// Bounded spin/sleep wait on an atomic flag returning true iff the flag became non-zero before
-/// @p timeout. Callers must drain/close workers before letting local state go out of scope on
-/// false return.
-[[nodiscard]] inline bool wait_atomic_flag(std::atomic<int> const& flag,
-                                           std::chrono::milliseconds timeout = std::chrono::seconds{
-                                             10}) noexcept
-{
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (flag.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  return flag.load(std::memory_order_acquire) != 0;
-}
-
-/// Terminal receiver for `BytesSender` with optional atomic sequence stamping and terminal-call
-/// accounting for teardown-ordering and exactly-once completion assertions.
-struct ManualBytesReceiver {
-  using receiver_concept = stdexec::receiver_t;
-
-  std::mutex* mutex;
-  std::condition_variable* cv;
-  bool* done;
-  Outcome<std::size_t>* outcome;
-  std::atomic<int>* seq{nullptr};
-  std::atomic<int>* completion_seq{nullptr};
-  std::size_t* terminal_calls{nullptr};
-
-  void set_value(std::size_t n) noexcept
-  {
-    if (seq != nullptr && completion_seq != nullptr) {
-      completion_seq->store(seq->fetch_add(1, std::memory_order_acq_rel) + 1,
-                            std::memory_order_release);
-    }
-    std::lock_guard lock(*mutex);
-    if (terminal_calls != nullptr) { ++(*terminal_calls); }
-    outcome->how   = Outcome<std::size_t>::Kind::VALUE;
-    outcome->value = n;
-    *done          = true;
-    cv->notify_all();
-  }
-  void set_error(std::exception_ptr e) noexcept
-  {
-    if (seq != nullptr && completion_seq != nullptr) {
-      completion_seq->store(seq->fetch_add(1, std::memory_order_acq_rel) + 1,
-                            std::memory_order_release);
-    }
-    std::lock_guard lock(*mutex);
-    if (terminal_calls != nullptr) { ++(*terminal_calls); }
-    outcome->how   = Outcome<std::size_t>::Kind::ERROR;
-    outcome->error = std::move(e);
-    *done          = true;
-    cv->notify_all();
-  }
-  void set_stopped() noexcept
-  {
-    if (seq != nullptr && completion_seq != nullptr) {
-      completion_seq->store(seq->fetch_add(1, std::memory_order_acq_rel) + 1,
-                            std::memory_order_release);
-    }
-    std::lock_guard lock(*mutex);
-    if (terminal_calls != nullptr) { ++(*terminal_calls); }
-    outcome->how = Outcome<std::size_t>::Kind::STOPPED;
-    *done        = true;
-    cv->notify_all();
-  }
-};
-
-/// Terminal receiver for `IoContext::close()` used by `drain_context_close_then_wait`.
-struct ManualCloseReceiver {
-  using receiver_concept = stdexec::receiver_t;
-
-  std::mutex* m;
-  std::condition_variable* cv;
-  bool* done;
-  bool* succeeded{nullptr};
-
-  void set_value() noexcept
-  {
-    std::lock_guard g(*m);
-    if (succeeded != nullptr) { *succeeded = true; }
-    *done = true;
-    cv->notify_all();
-  }
-  void set_error(std::exception_ptr) noexcept
-  {
-    std::lock_guard g(*m);
-    *done = true;
-    cv->notify_all();
-  }
-  void set_stopped() noexcept
-  {
-    std::lock_guard g(*m);
-    *done = true;
-    cv->notify_all();
-  }
-};
-
-/// Initiate `context.close()` on the stack (zero heap allocations, zero `Started` abandonment),
-/// wait up to @p close_timeout (stamping @p close_timeout_seq on timeout if provided), then wait
-/// unconditionally for @p wait_op_complete() and for `close()` completion before returning.
-template <class WaitOpComplete>
-inline void drain_context_close_then_wait(
-  kvikio::experimental::IoContext& context,
-  WaitOpComplete&& wait_op_complete,
-  std::chrono::milliseconds close_timeout = std::chrono::seconds{30},
-  std::atomic<int>* seq                   = nullptr,
-  std::atomic<int>* close_timeout_seq     = nullptr) noexcept
-{
-  std::mutex close_m;
-  std::condition_variable close_cv;
-  bool close_done{false};
-  auto close_op =
-    stdexec::connect(context.close(), ManualCloseReceiver{&close_m, &close_cv, &close_done});
-  stdexec::start(close_op);
-  {
-    std::unique_lock close_lock(close_m);
-    bool const closed_in_time =
-      close_cv.wait_for(close_lock, close_timeout, [&] { return close_done; });
-    if (!closed_in_time && seq != nullptr && close_timeout_seq != nullptr) {
-      close_timeout_seq->store(seq->fetch_add(1, std::memory_order_acq_rel) + 1,
-                               std::memory_order_release);
-    }
-  }
-  wait_op_complete();
-  {
-    std::unique_lock close_lock(close_m);
-    close_cv.wait(close_lock, [&] { return close_done; });
-  }
-}
-
-/// RAII drain guard for a stack-connected `BytesSender` operation on `IoContext`. On scope exit,
-/// releases any optional @p gate, ends any still-active @p capture if the op has not finished yet,
-/// initiates `context.close()`, and waits until BOTH the read op and `close()` reach terminal
-/// completion — even if `close_timeout` expires — so `op`, descriptors, callbacks, and buffers
-/// can never be destroyed while a worker is still accessing them.
-class ScopedContextOpDrain {
- public:
-  ScopedContextOpDrain(kvikio::experimental::IoContext& context,
-                       std::mutex& mutex,
-                       std::condition_variable& cv,
-                       bool const& done,
-                       StreamGate* gate                        = nullptr,
-                       ScopedStreamCapture* capture            = nullptr,
-                       std::atomic<int>* seq                   = nullptr,
-                       int* capture_end_seq                    = nullptr,
-                       std::chrono::milliseconds close_timeout = std::chrono::seconds{30},
-                       std::atomic<int>* close_timeout_seq     = nullptr) noexcept
-    : _context{&context},
-      _mutex{&mutex},
-      _cv{&cv},
-      _done{&done},
-      _gate{gate},
-      _capture{capture},
-      _seq{seq},
-      _capture_end_seq{capture_end_seq},
-      _close_timeout{close_timeout},
-      _close_timeout_seq{close_timeout_seq}
-  {
-  }
-
-  ScopedContextOpDrain(ScopedContextOpDrain const&)            = delete;
-  ScopedContextOpDrain& operator=(ScopedContextOpDrain const&) = delete;
-
-  ~ScopedContextOpDrain() noexcept
-  {
-    if (_gate != nullptr) { _gate->release(); }
-    std::unique_lock lock(*_mutex);
-    if (!*_done) {
-      lock.unlock();
-      if (_capture != nullptr && _capture->active()) {
-        if (_seq != nullptr && _capture_end_seq != nullptr) {
-          *_capture_end_seq = _seq->fetch_add(1, std::memory_order_acq_rel) + 1;
-        }
-        (void)_capture->end();
-      }
-      drain_context_close_then_wait(
-        *_context,
-        [this]() noexcept {
-          std::unique_lock relock(*_mutex);
-          _cv->wait(relock, [this] { return *_done; });
-        },
-        _close_timeout,
-        _seq,
-        _close_timeout_seq);
-    }
-  }
-
- private:
-  kvikio::experimental::IoContext* _context;
-  std::mutex* _mutex;
-  std::condition_variable* _cv;
-  bool const* _done;
-  StreamGate* _gate;
-  ScopedStreamCapture* _capture;
-  std::atomic<int>* _seq;
-  int* _capture_end_seq;
-  std::chrono::milliseconds _close_timeout;
-  std::atomic<int>* _close_timeout_seq;
-};
-
-struct GuardedReadResult {
-  bool completed_in_time{false};
-  std::size_t terminal_calls{0};
-  Outcome<std::size_t> outcome{};
-};
-
-/// Connect, start, and wait on @p sender under `ScopedContextOpDrain`. Never abandons an in-flight
-/// operation on timeout or early unwind.
-[[nodiscard]] inline GuardedReadResult run_guarded_sender(
-  kvikio::experimental::IoContext& context,
-  kvikio::experimental::BytesSender&& sender,
-  std::chrono::milliseconds timeout       = std::chrono::seconds{10},
-  StreamGate* gate                        = nullptr,
-  ScopedStreamCapture* capture            = nullptr,
-  std::chrono::milliseconds close_timeout = std::chrono::seconds{30})
-{
-  std::mutex done_m;
-  std::condition_variable done_cv;
-  bool done{false};
-  GuardedReadResult res{};
-  {
-    auto op = stdexec::connect(
-      std::move(sender),
-      ManualBytesReceiver{
-        &done_m, &done_cv, &done, &res.outcome, nullptr, nullptr, &res.terminal_calls});
-    ScopedContextOpDrain drain_op{
-      context, done_m, done_cv, done, gate, capture, nullptr, nullptr, close_timeout};
-    stdexec::start(op);
-    std::unique_lock lock(done_m);
-    res.completed_in_time = done_cv.wait_for(lock, timeout, [&] { return done; });
-  }
-  return res;
-}
-
-/// Lifetime-safe single-slice `IoContext::read` wrapper.
-[[nodiscard]] inline GuardedReadResult run_guarded_read(
-  kvikio::experimental::IoContext& context,
-  kvikio::experimental::IoObject const& object,
-  kvikio::experimental::ReadSlice const& slice,
-  kvikio::experimental::ReadOptions const& ropts = {},
-  std::chrono::milliseconds timeout              = std::chrono::seconds{10},
-  StreamGate* gate                               = nullptr,
-  ScopedStreamCapture* capture                   = nullptr,
-  std::chrono::milliseconds close_timeout        = std::chrono::seconds{30})
-{
-  return run_guarded_sender(
-    context, context.read(object, slice, ropts), timeout, gate, capture, close_timeout);
-}
-
-/// Lifetime-safe `IoContext::batch_read` wrapper for callers borrowing `slices` and `ready_cb`.
-[[nodiscard]] inline GuardedReadResult run_borrowed_batch_read(
-  kvikio::experimental::IoContext& context,
-  kvikio::experimental::IoObject const& object,
-  std::span<kvikio::experimental::ReadSlice const> slices,
-  kvikio::experimental::ReadOptions const& ropts = {},
-  kvikio::experimental::ReadyChunkCallback cb    = {},
-  std::chrono::milliseconds timeout              = std::chrono::seconds{10},
-  ScopedStreamCapture* capture                   = nullptr,
-  StreamGate* gate                               = nullptr,
-  std::chrono::milliseconds close_timeout        = std::chrono::seconds{30})
-{
-  return run_guarded_sender(
-    context, context.batch_read(object, slices, ropts, cb), timeout, gate, capture, close_timeout);
-}
-
-/// Stack-resident started `BytesSender` replacement for `kvikio::test::start(...)` against an
-/// `IoContext`. On destruction while incomplete, closes `context` and waits unconditionally until
-/// both the read op and `close()` finish before destroying `_op`.
-class GuardedBytesOp {
- public:
-  GuardedBytesOp(kvikio::experimental::IoContext& context,
-                 kvikio::experimental::BytesSender&& sender,
-                 StreamGate* gate             = nullptr,
-                 ScopedStreamCapture* capture = nullptr)
-    : _context{&context},
-      _gate{gate},
-      _capture{capture},
-      _op{stdexec::connect(
-        std::move(sender),
-        ManualBytesReceiver{&_mutex, &_cv, &_done, &_outcome, nullptr, nullptr, &_terminal_calls})}
-  {
-    stdexec::start(_op);
-  }
-
-  GuardedBytesOp(GuardedBytesOp const&)            = delete;
-  GuardedBytesOp& operator=(GuardedBytesOp const&) = delete;
-
-  ~GuardedBytesOp() noexcept
-  {
-    if (_gate != nullptr) { _gate->release(); }
-    std::unique_lock lock(_mutex);
-    if (!_done) {
-      lock.unlock();
-      if (_capture != nullptr && _capture->active()) { (void)_capture->end(); }
-      drain_context_close_then_wait(*_context, [this]() noexcept {
-        std::unique_lock relock(_mutex);
-        _cv.wait(relock, [this] { return _done; });
-      });
-    }
-  }
-
-  [[nodiscard]] bool wait_until_done(std::chrono::milliseconds timeout = std::chrono::seconds{
-                                       10}) noexcept
-  {
-    std::unique_lock lock(_mutex);
-    return _cv.wait_for(lock, timeout, [this] { return _done; });
-  }
-
-  [[nodiscard]] Outcome<std::size_t> const& outcome() const noexcept { return _outcome; }
-  [[nodiscard]] std::size_t terminal_calls() const noexcept { return _terminal_calls; }
-
- private:
-  kvikio::experimental::IoContext* _context;
-  StreamGate* _gate;
-  ScopedStreamCapture* _capture;
-  std::mutex _mutex;
-  std::condition_variable _cv;
-  bool _done{false};
-  std::size_t _terminal_calls{0};
-  Outcome<std::size_t> _outcome{};
-  stdexec::connect_result_t<kvikio::experimental::BytesSender, ManualBytesReceiver> _op;
-};
 
 }  // namespace kvikio::test

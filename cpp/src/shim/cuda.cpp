@@ -56,7 +56,6 @@ cudaAPI::cudaAPI()
   get_symbol(EventRecord, lib, KVIKIO_STRINGIFY(cuEventRecord));
   get_symbol(EventQuery, lib, KVIKIO_STRINGIFY(cuEventQuery));
   get_symbol(LaunchHostFunc, lib, KVIKIO_STRINGIFY(cuLaunchHostFunc));
-  get_symbol(StreamWaitEvent, lib, KVIKIO_STRINGIFY(cuStreamWaitEvent));
   get_symbol(StreamQuery, lib, KVIKIO_STRINGIFY(cuStreamQuery));
   get_symbol(MemHostGetFlags, lib, KVIKIO_STRINGIFY(cuMemHostGetFlags));
   get_symbol(CtxSetCurrent, lib, KVIKIO_STRINGIFY(cuCtxSetCurrent));

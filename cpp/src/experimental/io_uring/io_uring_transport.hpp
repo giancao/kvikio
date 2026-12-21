@@ -7,7 +7,6 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -53,8 +52,6 @@ class IoUringTransport final : public Transport {
     return !_all_read_reactors.empty();
   }
   [[nodiscard]] bool supports_device_reads(int device_id = -1) const noexcept override;
-  [[nodiscard]] CUstream acquire_per_thread_stream(int device_id) override;
-  void release_per_thread_stream(int device_id, CUstream stream) noexcept override;
 
   [[nodiscard]] std::shared_ptr<ObjectImpl const> open(std::string_view path,
                                                        OpenOptions const& options) override;
@@ -91,16 +88,10 @@ class IoUringTransport final : public Transport {
     alignas(64) std::atomic<std::size_t> next_read{0};
   };
 
-  struct PerDeviceStreamBridge;
-
-  [[nodiscard]] PerDeviceStreamBridge& bridge_for_device_locked(int device_id);
-
   IoUringOptions _options;
   // Destruction order invariant: `_reactors` are stopped, joined, and destroyed before
-  // `_ptds_bridges` (CUDA streams/events) and `_staging_pools` (CUDA host registrations & owners).
+  // `_staging_pools` (CUDA host registrations & owners).
   std::vector<HostStagingPool> _staging_pools;
-  std::mutex _bridge_mutex;
-  std::vector<std::unique_ptr<PerDeviceStreamBridge>> _ptds_bridges;
   std::unique_ptr<GroupState[]> _groups;
   std::size_t _num_groups{0};
   std::vector<std::unique_ptr<IoUringReactor>> _reactors;

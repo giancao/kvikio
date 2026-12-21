@@ -78,13 +78,12 @@ class ReadOp final : public InlineOp, public RequestCore, public SliceObserver {
   void resolved(std::exception_ptr error, bool stopped) noexcept override;
 
  private:
-  ~ReadOp();
+  ~ReadOp() = default;
 
   [[nodiscard]] std::span<ReadSlice const> slices() const noexcept
   {
     return {request_slices(), _slice_count};
   }
-  void release_borrowed_stream() noexcept;
 
   Transport* _transport{nullptr};
   SubmitGate* _gate{nullptr};
@@ -95,7 +94,6 @@ class ReadOp final : public InlineOp, public RequestCore, public SliceObserver {
   std::unique_ptr<std::atomic<std::size_t>[]> _slice_delivered{};
   std::size_t _slice_count{0};
   Waiter<std::size_t>* _waiter{nullptr};
-  bool _borrowed_stream{false};
   bool _heap_allocated{false};
   std::atomic<bool> _active_in_transport{false};
 #ifndef NDEBUG

@@ -118,7 +118,7 @@ WorkerCudaContextCache::PrimaryAcquireResult WorkerCudaContextCache::acquire_pri
 }
 
 WorkerCudaContextCache::BindResult WorkerCudaContextCache::bind_context(
-  CUcontext target_ctx, int device_id, bool is_primary, bool verify_current) noexcept
+  CUcontext target_ctx, int device_id, bool verify_current) noexcept
 {
   if (target_ctx == nullptr) { return {CUDA_ERROR_INVALID_CONTEXT, false}; }
   auto* const cuda = try_cuda_api();
@@ -144,7 +144,7 @@ WorkerCudaContextCache::BindResult WorkerCudaContextCache::bind_context(
   _cuda_initialized = true;
   if (set_rc == CUDA_SUCCESS) {
     _bound_ctx            = target_ctx;
-    _bound_device_id      = is_primary ? device_id : -1;
+    _bound_device_id      = device_id;
     _dirty_after_callback = false;
     return {CUDA_SUCCESS, false, /*freshly_bound=*/true};
   }
@@ -153,9 +153,6 @@ WorkerCudaContextCache::BindResult WorkerCudaContextCache::bind_context(
     return {set_rc, true, false};
   }
 
-  // Non-driver-dead bind error (`201`, unattributed `709`, `911`, `805`, `999`, etc.): clear
-  // cached bound handle and keep `_dirty_after_callback = true` so subsequent calls never assume
-  // clean binding and an attempted non-primary scope still runs its single-call detach.
   reset_bound_tracking();
   _dirty_after_callback = true;
   return {set_rc, false, false};
@@ -166,36 +163,12 @@ WorkerCudaContextCache::BindPrimaryResult WorkerCudaContextCache::bind_primary(
 {
   auto const acq = acquire_primary(target_device);
   if (acq.rc != CUDA_SUCCESS) { return {acq.rc, is_driver_dead_cuda_error(acq.rc)}; }
-  auto const bind = bind_context(acq.ctx, target_device, /*is_primary=*/true, verify_current);
+  auto const bind = bind_context(acq.ctx, target_device, verify_current);
   if (bind.rc != CUDA_SUCCESS) {
     if (acq.slot_owned && !bind.driver_dead) { release_slot_primary(acq.ctx, acq.device); }
     return {bind.rc, bind.driver_dead};
   }
   return {CUDA_SUCCESS, false, acq.ctx, acq.device, acq.slot_owned};
-}
-
-CUresult WorkerCudaContextCache::detach_non_primary(CUcontext ctx) noexcept
-{
-  if (ctx == nullptr) { return CUDA_SUCCESS; }
-  if (_bound_ctx != ctx && !_dirty_after_callback) { return CUDA_SUCCESS; }
-  auto* const cuda = try_cuda_api();
-  if (cuda == nullptr) {
-    reset_bound_tracking();
-    return CUDA_SUCCESS;
-  }
-  auto const set_rc = cuda->CtxSetCurrent(nullptr);
-  if (set_rc == CUDA_SUCCESS) {
-    reset_bound_tracking();
-    return CUDA_SUCCESS;
-  }
-  if (is_driver_dead_cuda_error(set_rc)) {
-    clear_cache_without_release();
-    return set_rc;
-  }
-  // Fail straight (O2): clear tracked handle, keep binding dirty, never call `cuCtxPopCurrent`.
-  reset_bound_tracking();
-  _dirty_after_callback = true;
-  return set_rc;
 }
 
 CUresult WorkerCudaContextCache::release_slot_primary(CUcontext ctx,
@@ -331,7 +304,7 @@ void WorkerEventPool::destroy_all(WorkerCudaContextCache& ctx_cache) noexcept
     if (!driver_dead && bucket.device_id >= 0) {
       CUcontext const ctx = ctx_cache.find_cached(bucket.device_id);
       if (ctx != nullptr) {
-        auto const bind_res = ctx_cache.bind_context(ctx, bucket.device_id, /*is_primary=*/true);
+        auto const bind_res = ctx_cache.bind_context(ctx, bucket.device_id);
         if (bind_res.rc == CUDA_SUCCESS) {
           for (std::size_t i = 0; i < bucket.free_count; ++i) {
             auto const rc         = cuda->EventDestroy(bucket.free_events[i]);

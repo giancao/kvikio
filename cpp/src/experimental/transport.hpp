@@ -110,21 +110,6 @@ class Transport {
     return host_staging_bytes() != 0;
   }
 
-  /// Bridge `CU_STREAM_PER_THREAD` on the calling (`Operation::start()`) thread into a surrogate
-  /// non-blocking stream ordered after the calling thread's per-thread default stream work.
-  [[nodiscard]] virtual CUstream acquire_per_thread_stream(int device_id)
-  {
-    (void)device_id;
-    return CU_STREAM_PER_THREAD;
-  }
-
-  /// Return a surrogate stream previously acquired via `acquire_per_thread_stream()`.
-  virtual void release_per_thread_stream(int device_id, CUstream stream) noexcept
-  {
-    (void)device_id;
-    (void)stream;
-  }
-
   /// Maximum contiguous bytes a single physical read op may cover before splitting across multiple
   /// `SliceObserver::on_slice_progress()` calls.
   [[nodiscard]] virtual std::size_t max_contiguous_read_op_bytes() const noexcept
