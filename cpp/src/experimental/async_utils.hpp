@@ -18,6 +18,7 @@
 #include <cuda.h>
 
 #include <kvikio/experimental/detail/async.hpp>
+#include <kvikio/experimental/io_context.hpp>
 #include <kvikio/experimental/io_types.hpp>
 #include <kvikio/logger.hpp>
 #include <kvikio/shim/cuda.hpp>
@@ -74,12 +75,97 @@ inline constexpr std::size_t staging_block_alignment = 4096;
   }
 }
 
-/// Returns true for `CUDA_ERROR_EXTERNAL_DEVICE` (911), which requires context-poisoning
-/// confirmation before concluding that in-flight DMA has stopped.
-[[nodiscard]] constexpr bool is_external_device_error(CUresult code) noexcept
+/// Returns true for CUDA Driver API errors that map to downstream device-health fatal statuses
+/// when selecting the winning error across multiple credits of one logical request.
+///
+/// Kept strictly separate from DMA-stop evidence (`is_context_dead_cuda_error` /
+/// `is_driver_dead_cuda_error`): includes final delivered `CUDA_ERROR_UNKNOWN (999)` (which never
+/// proves DMA has stopped) and excludes `NOT_INITIALIZED (3)`, `DEINITIALIZED (4)`,
+/// `NO_DEVICE (100)`, `INVALID_DEVICE (101)`, `INVALID_CONTEXT (201)`,
+/// `MPS_CONNECTION_FAILED (805)`, and `EXTERNAL_DEVICE (911)`.
+[[nodiscard]] constexpr bool is_fatal_report_cuda_error(CUresult code) noexcept
 {
-  return static_cast<int>(code) == 911;
+  switch (code) {
+    case CUDA_ERROR_ILLEGAL_ADDRESS:
+    case CUDA_ERROR_LAUNCH_TIMEOUT:
+    case CUDA_ERROR_LAUNCH_FAILED:
+    case CUDA_ERROR_HARDWARE_STACK_ERROR:
+    case CUDA_ERROR_ILLEGAL_INSTRUCTION:
+    case CUDA_ERROR_MISALIGNED_ADDRESS:
+    case CUDA_ERROR_INVALID_ADDRESS_SPACE:
+    case CUDA_ERROR_INVALID_PC:
+    case CUDA_ERROR_ASSERT:
+    case CUDA_ERROR_ECC_UNCORRECTABLE:
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED:
+    case CUDA_ERROR_MPS_CLIENT_TERMINATED:
+    case CUDA_ERROR_UNKNOWN: return true;
+    default: break;
+  }
+  switch (static_cast<int>(code)) {
+    case 226:  // CUDA_ERROR_CONTAINED
+    case 721:  // CUDA_ERROR_TENSOR_MEMORY_LEAK
+      return true;
+    default: return false;
+  }
 }
+
+static_assert(static_cast<int>(CUDA_ERROR_MPS_CLIENT_TERMINATED) == 810);
+static_assert(static_cast<int>(CUDA_ERROR_MPS_CONNECTION_FAILED) == 805);
+
+// Lock all three classifiers on MPS termination (810) vs connection failure (805).
+static_assert(is_context_dead_cuda_error(CUDA_ERROR_MPS_CLIENT_TERMINATED));
+static_assert(is_driver_dead_cuda_error(CUDA_ERROR_MPS_CLIENT_TERMINATED));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_MPS_CLIENT_TERMINATED));
+static_assert(!is_context_dead_cuda_error(CUDA_ERROR_MPS_CONNECTION_FAILED));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_MPS_CONNECTION_FAILED));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_MPS_CONNECTION_FAILED));
+
+// Lock DMA-stop classifiers' exclusions and driver-dead membership.
+static_assert(!is_context_dead_cuda_error(CUDA_ERROR_INVALID_CONTEXT));
+static_assert(!is_context_dead_cuda_error(static_cast<CUresult>(911)));
+static_assert(!is_context_dead_cuda_error(CUDA_ERROR_UNKNOWN));
+static_assert(is_context_dead_cuda_error(CUDA_ERROR_NOT_INITIALIZED));
+static_assert(is_context_dead_cuda_error(CUDA_ERROR_DEINITIALIZED));
+static_assert(is_context_dead_cuda_error(CUDA_ERROR_NO_DEVICE));
+static_assert(is_context_dead_cuda_error(CUDA_ERROR_INVALID_DEVICE));
+static_assert(is_context_dead_cuda_error(static_cast<CUresult>(226)));
+static_assert(is_context_dead_cuda_error(static_cast<CUresult>(721)));
+
+static_assert(is_driver_dead_cuda_error(CUDA_ERROR_NOT_INITIALIZED));
+static_assert(is_driver_dead_cuda_error(CUDA_ERROR_DEINITIALIZED));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_NO_DEVICE));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_INVALID_DEVICE));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_INVALID_CONTEXT));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_ILLEGAL_ADDRESS));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_CONTEXT_IS_DESTROYED));
+static_assert(!is_driver_dead_cuda_error(static_cast<CUresult>(911)));
+static_assert(!is_driver_dead_cuda_error(CUDA_ERROR_UNKNOWN));
+
+// Lock exact 15-code downstream device-health reporting set and explicit exclusions.
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_ECC_UNCORRECTABLE));
+static_assert(is_fatal_report_cuda_error(static_cast<CUresult>(226)));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_ILLEGAL_ADDRESS));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_LAUNCH_TIMEOUT));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_CONTEXT_IS_DESTROYED));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_ASSERT));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_HARDWARE_STACK_ERROR));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_ILLEGAL_INSTRUCTION));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_MISALIGNED_ADDRESS));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_INVALID_ADDRESS_SPACE));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_INVALID_PC));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_LAUNCH_FAILED));
+static_assert(is_fatal_report_cuda_error(static_cast<CUresult>(721)));
+static_assert(is_fatal_report_cuda_error(CUDA_ERROR_UNKNOWN));
+
+static_assert(!is_fatal_report_cuda_error(CUDA_SUCCESS));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_OUT_OF_MEMORY));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_NOT_READY));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_NOT_INITIALIZED));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_DEINITIALIZED));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_NO_DEVICE));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_INVALID_DEVICE));
+static_assert(!is_fatal_report_cuda_error(CUDA_ERROR_INVALID_CONTEXT));
+static_assert(!is_fatal_report_cuda_error(static_cast<CUresult>(911)));
 
 /// Checks via `cuStreamIsCapturing` that @p stream is neither actively capturing nor in an
 /// invalidated capture state. Must be called with a valid CUDA context current on the calling

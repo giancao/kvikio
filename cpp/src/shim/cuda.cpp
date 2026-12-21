@@ -4,6 +4,7 @@
  */
 
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -108,6 +109,17 @@ CUresult cudaAPI::cuda_memcpy_async(CUdeviceptr dst,
 namespace {
 
 #if CUDA_VERSION >= 12080
+[[nodiscard]] bool scratch_ranges_overlap(std::span<CUdeviceptr const> a,
+                                          std::span<CUdeviceptr const> b) noexcept
+{
+  auto const* const a_begin = reinterpret_cast<std::byte const*>(a.data());
+  auto const* const a_end   = reinterpret_cast<std::byte const*>(a.data() + a.size());
+  auto const* const b_begin = reinterpret_cast<std::byte const*>(b.data());
+  auto const* const b_end   = reinterpret_cast<std::byte const*>(b.data() + b.size());
+  std::less<std::byte const*> const less{};
+  return less(a_begin, b_end) && less(b_begin, a_end);
+}
+
 CUresult run_memcpy_batch_async(cudaAPI& api,
                                 std::span<CUdeviceptr> dst_ptrs,
                                 std::span<CUdeviceptr> src_ptrs,
@@ -199,11 +211,13 @@ CUresult cudaAPI::cuda_memcpy_batch_async_noexcept(std::span<void* const> dsts,
         dst_scratch.size() >= dsts.size() && src_scratch.size() >= srcs.size()) {
       auto const dst_ptrs = dst_scratch.first(dsts.size());
       auto const src_ptrs = src_scratch.first(srcs.size());
-      for (std::size_t i = 0; i < dsts.size(); ++i) {
-        dst_ptrs[i] = reinterpret_cast<CUdeviceptr>(dsts[i]);
-        src_ptrs[i] = reinterpret_cast<CUdeviceptr>(srcs[i]);
+      if (!scratch_ranges_overlap(dst_ptrs, src_ptrs)) {
+        for (std::size_t i = 0; i < dsts.size(); ++i) {
+          dst_ptrs[i] = reinterpret_cast<CUdeviceptr>(dsts[i]);
+          src_ptrs[i] = reinterpret_cast<CUdeviceptr>(srcs[i]);
+        }
+        return run_memcpy_batch_async(api, dst_ptrs, src_ptrs, sizes, stream);
       }
-      return run_memcpy_batch_async(api, dst_ptrs, src_ptrs, sizes, stream);
     }
 #else
     (void)dst_scratch;

@@ -414,3 +414,73 @@ TEST_F(CudaMemcpyBatchAsyncTest, default_streams_bypass_memcpy_batch_async)
   EXPECT_EQ(counter.calls(), 0U);
 #endif
 }
+
+TEST_F(CudaMemcpyBatchAsyncTest, noexcept_overlapping_scratch_falls_back_safely)
+{
+  auto* const dev_bytes        = static_cast<std::byte*>(_device.ptr);
+  auto const* const host_bytes = static_cast<std::byte const*>(_host);
+
+  std::array<void*, 2> const dsts{dev_bytes + 0, dev_bytes + 1024};
+  std::array<void const*, 2> const srcs{host_bytes + 64, host_bytes + 2048};
+  std::array<std::size_t, 2> const sizes{256, 128};
+  auto const expected_0 = host_slice(64, 256);
+  auto const expected_1 = host_slice(2048, 128);
+
+#if CUDA_VERSION >= 12080
+  MemcpyBatchAsyncCounterGuard counter;
+#endif
+
+  struct Case {
+    char const* name;
+    std::size_t count;
+    std::size_t dst_off;
+    std::size_t dst_len;
+    std::size_t src_off;
+    std::size_t src_len;
+    bool expect_batch;
+  };
+  constexpr std::array<Case, 7> cases{{
+    {"exact_overlap_n1", 1, 0, 1, 0, 1, false},
+    {"exact_overlap_n2", 2, 0, 2, 0, 2, false},
+    {"dst_before_src_overlap_by_1", 2, 0, 2, 1, 2, false},
+    {"src_before_dst_overlap_by_1", 2, 1, 2, 0, 2, false},
+    {"adjacent_dst_before_src", 2, 0, 2, 2, 2, true},
+    {"adjacent_src_before_dst", 2, 2, 2, 0, 2, true},
+    {"unused_tail_overlap_only", 2, 0, 4, 2, 4, true},
+  }};
+
+  std::array<CUdeviceptr, 6> backing{};
+  for (auto const& c : cases) {
+    SCOPED_TRACE(c.name);
+    KVIKIO_CHECK_CUDA(cudaMemset(_device.ptr, 0, buffer_size));
+    KVIKIO_CHECK_CUDA(cudaDeviceSynchronize());
+#if CUDA_VERSION >= 12080
+    counter.reset_calls();
+#endif
+
+    auto const dst_span = std::span<void* const>{dsts}.first(c.count);
+    auto const src_span = std::span<void const* const>{srcs}.first(c.count);
+    auto const sz_span  = std::span<std::size_t const>{sizes}.first(c.count);
+    auto const dst_scr  = std::span<CUdeviceptr>{backing}.subspan(c.dst_off, c.dst_len);
+    auto const src_scr  = std::span<CUdeviceptr>{backing}.subspan(c.src_off, c.src_len);
+
+    ASSERT_EQ(kvikio::cudaAPI::cuda_memcpy_batch_async_noexcept(
+                dst_span, src_span, sz_span, _stream, dst_scr, src_scr),
+              CUDA_SUCCESS);
+    sync();
+
+    EXPECT_EQ(device_slice(0, 256), expected_0);
+    EXPECT_EQ(host_slice(64, 256), expected_0);
+    if (c.count == 2) {
+      EXPECT_EQ(device_slice(1024, 128), expected_1);
+      EXPECT_EQ(host_slice(2048, 128), expected_1);
+    }
+#if CUDA_VERSION >= 12080
+    if (c.expect_batch && counter.has_batch_api()) {
+      EXPECT_EQ(counter.calls(), 1U);
+    } else {
+      EXPECT_EQ(counter.calls(), 0U);
+    }
+#endif
+  }
+}

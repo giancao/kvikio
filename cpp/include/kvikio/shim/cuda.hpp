@@ -179,7 +179,9 @@ class cudaAPI {
    * Copies `sizes[i]` bytes from `srcs[i]` to `dsts[i]` for every entry. Returns
    * `CUDA_ERROR_INVALID_VALUE` if span lengths differ and `CUDA_SUCCESS` for an empty batch.
    * On CUDA 12.8 and newer, when `MemcpyBatchAsync` is loaded, `stream` is not a default stream,
-   * and both scratch spans hold at least `dsts.size()` entries, registered host pointers are
+   * both scratch spans hold at least `dsts.size()` entries, and their active prefixes
+   * `dst_scratch.first(dsts.size())` and `src_scratch.first(srcs.size())` do not overlap (adjacent
+   * prefixes or overlap solely in unused tails still qualify), registered host pointers are
    * translated into `dst_scratch` / `src_scratch` with zero heap allocations and submitted in one
    * `cuMemcpyBatchAsync` call. Otherwise each entry is issued via `cuMemcpyAsync`, returning the
    * first non-`CUDA_SUCCESS` status.

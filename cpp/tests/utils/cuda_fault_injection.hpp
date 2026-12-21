@@ -9,6 +9,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include <cuda.h>
 
@@ -25,25 +27,14 @@ namespace kvikio::test {
 ///      or construct a guard concurrently with worker CUDA calls.
 ///   4. Drain/close the `IoContext` / reactor before guards are destroyed.
 struct CudaFaultScript {
-  /// Injected status code (`CUDA_SUCCESS` disables injection and passes through to the real call).
   std::atomic<int> injected_error{static_cast<int>(CUDA_SUCCESS)};
-  /// Optional filter: when non-zero, only inject when the handle matches this address.
   std::atomic<std::uintptr_t> target_handle{0};
-  /// 1-based call index to start failing on (0 = fail every matching call while error is active).
   std::atomic<std::size_t> fail_on_call{0};
-  /// Number of matching failures remaining (`-1` = unlimited while `injected_error !=
-  /// CUDA_SUCCESS`).
   std::atomic<std::int64_t> remaining_failures{-1};
-  /// If true, invoke the real CUDA driver function first and then return `injected_error`.
   std::atomic<bool> call_real_first{false};
-  /// Total invocations observed by the hook (including non-matching pass-through calls).
   std::atomic<std::size_t> total_calls{0};
-  /// Total invocations that have finished executing the underlying CUDA call (incremented with
-  /// release ordering right before returning).
   std::atomic<std::size_t> completed_calls{0};
-  /// Matching invocations observed by the hook.
   std::atomic<std::size_t> matched_calls{0};
-  /// Number of times this hook actually injected a non-`CUDA_SUCCESS` return code.
   std::atomic<std::size_t> injected_calls{0};
 
   void set_error(CUresult code,
@@ -110,144 +101,6 @@ struct CudaFaultScript {
   }
 };
 
-class ScopedCtxPushCurrentFault {
- public:
-  ScopedCtxPushCurrentFault()
-  {
-    assert(_active == nullptr && "nested ScopedCtxPushCurrentFault is not supported");
-    auto& cuda          = kvikio::cudaAPI::instance();
-    _original           = cuda.CtxPushCurrent;
-    _active             = this;
-    cuda.CtxPushCurrent = &trampoline;
-  }
-
-  ~ScopedCtxPushCurrentFault()
-  {
-    kvikio::cudaAPI::instance().CtxPushCurrent = _original;
-    _active                                    = nullptr;
-  }
-
-  ScopedCtxPushCurrentFault(ScopedCtxPushCurrentFault const&)            = delete;
-  ScopedCtxPushCurrentFault& operator=(ScopedCtxPushCurrentFault const&) = delete;
-
-  CudaFaultScript script{};
-  std::atomic<std::uintptr_t> watch_ctx{0};
-  std::atomic<std::size_t> watch_hits{0};
-
- private:
-  static CUresult CUDAAPI trampoline(CUcontext ctx)
-  {
-    auto* const self = _active;
-    auto const w     = self->watch_ctx.load(std::memory_order_acquire);
-    if (w != 0 && reinterpret_cast<std::uintptr_t>(ctx) == w) {
-      self->watch_hits.fetch_add(1, std::memory_order_acq_rel);
-    }
-    return self->script.invoke(ctx, [&] { return self->_original(ctx); });
-  }
-
-  decltype(cuCtxPushCurrent)* _original{nullptr};
-  inline static ScopedCtxPushCurrentFault* _active{nullptr};
-};
-
-class ScopedEventRecordFault {
- public:
-  ScopedEventRecordFault()
-  {
-    assert(_active == nullptr && "nested ScopedEventRecordFault is not supported");
-    auto& cuda       = kvikio::cudaAPI::instance();
-    _original        = cuda.EventRecord;
-    _active          = this;
-    cuda.EventRecord = &trampoline;
-  }
-
-  ~ScopedEventRecordFault()
-  {
-    kvikio::cudaAPI::instance().EventRecord = _original;
-    _active                                 = nullptr;
-  }
-
-  ScopedEventRecordFault(ScopedEventRecordFault const&)            = delete;
-  ScopedEventRecordFault& operator=(ScopedEventRecordFault const&) = delete;
-
-  CudaFaultScript script{};
-
- private:
-  static CUresult CUDAAPI trampoline(CUevent ev, CUstream stream)
-  {
-    auto* const self = _active;
-    return self->script.invoke(stream, [&] { return self->_original(ev, stream); });
-  }
-
-  decltype(cuEventRecord)* _original{nullptr};
-  inline static ScopedEventRecordFault* _active{nullptr};
-};
-
-class ScopedEventQueryFault {
- public:
-  ScopedEventQueryFault()
-  {
-    assert(_active == nullptr && "nested ScopedEventQueryFault is not supported");
-    auto& cuda      = kvikio::cudaAPI::instance();
-    _original       = cuda.EventQuery;
-    _active         = this;
-    cuda.EventQuery = &trampoline;
-  }
-
-  ~ScopedEventQueryFault()
-  {
-    kvikio::cudaAPI::instance().EventQuery = _original;
-    _active                                = nullptr;
-  }
-
-  ScopedEventQueryFault(ScopedEventQueryFault const&)            = delete;
-  ScopedEventQueryFault& operator=(ScopedEventQueryFault const&) = delete;
-
-  CudaFaultScript script{};
-
- private:
-  static CUresult CUDAAPI trampoline(CUevent ev)
-  {
-    auto* const self = _active;
-    return self->script.invoke(ev, [&] { return self->_original(ev); });
-  }
-
-  decltype(cuEventQuery)* _original{nullptr};
-  inline static ScopedEventQueryFault* _active{nullptr};
-};
-
-class ScopedStreamQueryFault {
- public:
-  ScopedStreamQueryFault()
-  {
-    assert(_active == nullptr && "nested ScopedStreamQueryFault is not supported");
-    auto& cuda       = kvikio::cudaAPI::instance();
-    _original        = cuda.StreamQuery;
-    _active          = this;
-    cuda.StreamQuery = &trampoline;
-  }
-
-  ~ScopedStreamQueryFault()
-  {
-    kvikio::cudaAPI::instance().StreamQuery = _original;
-    _active                                 = nullptr;
-  }
-
-  ScopedStreamQueryFault(ScopedStreamQueryFault const&)            = delete;
-  ScopedStreamQueryFault& operator=(ScopedStreamQueryFault const&) = delete;
-
-  CudaFaultScript script{};
-
- private:
-  static CUresult CUDAAPI trampoline(CUstream stream)
-  {
-    auto* const self = _active;
-    return self->script.invoke(stream, [&] { return self->_original(stream); });
-  }
-
-  decltype(cuStreamQuery)* _original{nullptr};
-  inline static ScopedStreamQueryFault* _active{nullptr};
-};
-
 /// Lock-free observer checking whether any observed H2D source pointer falls inside `[begin, end)`.
 struct SrcRangeObserver {
   std::atomic<std::uintptr_t> forbidden_begin{0};
@@ -272,61 +125,77 @@ struct SrcRangeObserver {
   }
 };
 
-class ScopedCtxPopCurrentFault {
+/// RAII guard hooking a plain function-pointer member of `kvikio::cudaAPI`.
+/// Declare as the LAST member of the owner struct so every member's lifetime begins before
+/// the trampoline is installed and ends only after the original pointer is restored.
+template <auto MemberPtr, class Owner>
+class CudaApiHookGuard {
  public:
-  ScopedCtxPopCurrentFault()
+  explicit CudaApiHookGuard(Owner* owner)
   {
-    assert(_active == nullptr && "nested ScopedCtxPopCurrentFault is not supported");
-    auto& cuda         = kvikio::cudaAPI::instance();
-    _original          = cuda.CtxPopCurrent;
-    _active            = this;
-    cuda.CtxPopCurrent = &trampoline;
+    assert(_active == nullptr && "nested CUDA shim hook is not supported");
+    auto& slot = kvikio::cudaAPI::instance().*MemberPtr;
+    _original  = slot;
+    _active    = owner;
+    slot       = &Owner::trampoline;
   }
 
-  ~ScopedCtxPopCurrentFault()
+  ~CudaApiHookGuard()
   {
-    kvikio::cudaAPI::instance().CtxPopCurrent = _original;
-    _active                                   = nullptr;
+    kvikio::cudaAPI::instance().*MemberPtr = _original;
+    _active                                = nullptr;
   }
 
-  ScopedCtxPopCurrentFault(ScopedCtxPopCurrentFault const&)            = delete;
-  ScopedCtxPopCurrentFault& operator=(ScopedCtxPopCurrentFault const&) = delete;
+  CudaApiHookGuard(CudaApiHookGuard const&)            = delete;
+  CudaApiHookGuard& operator=(CudaApiHookGuard const&) = delete;
 
-  CudaFaultScript script{};
+  using FnPtr = std::remove_reference_t<decltype(std::declval<kvikio::cudaAPI&>().*MemberPtr)>;
+
+  [[nodiscard]] FnPtr original() const noexcept { return _original; }
+  [[nodiscard]] static Owner* active() noexcept { return _active; }
 
  private:
-  static CUresult CUDAAPI trampoline(CUcontext* pctx)
-  {
-    auto* const self = _active;
-    CUcontext cur{nullptr};
-    (void)kvikio::cudaAPI::instance().CtxGetCurrent(&cur);
-    return self->script.invoke(cur, [&] { return self->_original(pctx); });
-  }
-
-  decltype(cuCtxPopCurrent)* _original{nullptr};
-  inline static ScopedCtxPopCurrentFault* _active{nullptr};
+  FnPtr _original{nullptr};
+  inline static Owner* _active{nullptr};
 };
 
-class ScopedCtxSetCurrentFault {
- public:
-  ScopedCtxSetCurrentFault()
+struct ScopedCtxPushCurrentFault {
+  CudaFaultScript script{};
+  std::atomic<std::uintptr_t> watch_ctx{0};
+  std::atomic<std::size_t> watch_hits{0};
+
+  static CUresult CUDAAPI trampoline(CUcontext ctx)
   {
-    assert(_active == nullptr && "nested ScopedCtxSetCurrentFault is not supported");
-    auto& cuda         = kvikio::cudaAPI::instance();
-    _original          = cuda.CtxSetCurrent;
-    _active            = this;
-    cuda.CtxSetCurrent = &trampoline;
+    auto* const self = Hook::active();
+    auto const w     = self->watch_ctx.load(std::memory_order_acquire);
+    if (w != 0 && reinterpret_cast<std::uintptr_t>(ctx) == w) {
+      self->watch_hits.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return self->script.invoke(ctx, [&] { return self->_hook.original()(ctx); });
   }
 
-  ~ScopedCtxSetCurrentFault()
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::CtxPushCurrent, ScopedCtxPushCurrentFault>;
+  Hook _hook{this};
+};
+
+struct ScopedCtxPopCurrentFault {
+  CudaFaultScript script{};
+
+  static CUresult CUDAAPI trampoline(CUcontext* pctx)
   {
-    kvikio::cudaAPI::instance().CtxSetCurrent = _original;
-    _active                                   = nullptr;
+    auto* const self = Hook::active();
+    CUcontext cur{nullptr};
+    (void)kvikio::cudaAPI::instance().CtxGetCurrent(&cur);
+    return self->script.invoke(cur, [&] { return self->_hook.original()(pctx); });
   }
 
-  ScopedCtxSetCurrentFault(ScopedCtxSetCurrentFault const&)            = delete;
-  ScopedCtxSetCurrentFault& operator=(ScopedCtxSetCurrentFault const&) = delete;
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::CtxPopCurrent, ScopedCtxPopCurrentFault>;
+  Hook _hook{this};
+};
 
+struct ScopedCtxSetCurrentFault {
   CudaFaultScript script{};
   /// Optional fault script applied specifically to `cuCtxSetCurrent(nullptr)` calls when armed.
   CudaFaultScript null_script{};
@@ -334,10 +203,9 @@ class ScopedCtxSetCurrentFault {
   std::atomic<std::uintptr_t> watch_ctx{0};
   std::atomic<std::size_t> watch_hits{0};
 
- private:
   static CUresult CUDAAPI trampoline(CUcontext ctx)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     if (ctx == nullptr) { self->null_total_calls.fetch_add(1, std::memory_order_acq_rel); }
     auto const w = self->watch_ctx.load(std::memory_order_acquire);
     if (w != 0 && reinterpret_cast<std::uintptr_t>(ctx) == w) {
@@ -345,164 +213,146 @@ class ScopedCtxSetCurrentFault {
     }
     if (ctx == nullptr && static_cast<CUresult>(self->null_script.injected_error.load(
                             std::memory_order_acquire)) != CUDA_SUCCESS) {
-      return self->null_script.invoke(ctx, [&] { return self->_original(ctx); });
+      return self->null_script.invoke(ctx, [&] { return self->_hook.original()(ctx); });
     }
-    return self->script.invoke(ctx, [&] { return self->_original(ctx); });
+    return self->script.invoke(ctx, [&] { return self->_hook.original()(ctx); });
   }
 
-  decltype(cuCtxSetCurrent)* _original{nullptr};
-  inline static ScopedCtxSetCurrentFault* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::CtxSetCurrent, ScopedCtxSetCurrentFault>;
+  Hook _hook{this};
 };
 
-class ScopedDeviceGetFault {
- public:
-  ScopedDeviceGetFault()
+struct ScopedEventRecordFault {
+  CudaFaultScript script{};
+
+  static CUresult CUDAAPI trampoline(CUevent ev, CUstream stream)
   {
-    assert(_active == nullptr && "nested ScopedDeviceGetFault is not supported");
-    auto& cuda     = kvikio::cudaAPI::instance();
-    _original      = cuda.DeviceGet;
-    _active        = this;
-    cuda.DeviceGet = &trampoline;
+    auto* const self = Hook::active();
+    return self->script.invoke(stream, [&] { return self->_hook.original()(ev, stream); });
   }
 
-  ~ScopedDeviceGetFault()
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::EventRecord, ScopedEventRecordFault>;
+  Hook _hook{this};
+};
+
+struct ScopedEventQueryFault {
+  CudaFaultScript script{};
+
+  static CUresult CUDAAPI trampoline(CUevent ev)
   {
-    kvikio::cudaAPI::instance().DeviceGet = _original;
-    _active                               = nullptr;
+    auto* const self = Hook::active();
+    return self->script.invoke(ev, [&] { return self->_hook.original()(ev); });
   }
 
-  ScopedDeviceGetFault(ScopedDeviceGetFault const&)            = delete;
-  ScopedDeviceGetFault& operator=(ScopedDeviceGetFault const&) = delete;
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::EventQuery, ScopedEventQueryFault>;
+  Hook _hook{this};
+};
 
+struct ScopedStreamQueryFault {
+  CudaFaultScript script{};
+
+  static CUresult CUDAAPI trampoline(CUstream stream)
+  {
+    auto* const self = Hook::active();
+    return self->script.invoke(stream, [&] { return self->_hook.original()(stream); });
+  }
+
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::StreamQuery, ScopedStreamQueryFault>;
+  Hook _hook{this};
+};
+
+struct ScopedDeviceGetFault {
   [[nodiscard]] static int last_ordinal_on_thread() noexcept { return _last_ordinal; }
 
   /// Optional ordinal alias: when `ordinal == remap_from` (>= 0), forward `remap_to` to the real
-  /// `cuDeviceGet` so single-GPU tests can exercise genuine multi-device context cache switching.
+  /// `cuDeviceGet` so single-GPU tests can exercise multi-ordinal context cache paths.
   std::atomic<int> remap_from{-1};
   std::atomic<int> remap_to{0};
+  /// Optional range alias: when `remap_min_ordinal >= 0 && ordinal >= remap_min_ordinal`, forward
+  /// `remap_to` to the real `cuDeviceGet` (for sparse/out-of-range ordinal tests).
+  std::atomic<int> remap_min_ordinal{-1};
   CudaFaultScript script{};
 
- private:
   static CUresult CUDAAPI trampoline(CUdevice* device, int ordinal)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     _last_ordinal    = ordinal;
     return self->script.invoke(
       reinterpret_cast<void const*>(static_cast<std::uintptr_t>(ordinal)), [&] {
-        int const from = self->remap_from.load(std::memory_order_acquire);
-        int const target =
-          (from >= 0 && ordinal == from) ? self->remap_to.load(std::memory_order_relaxed) : ordinal;
-        return self->_original(device, target);
+        int const from   = self->remap_from.load(std::memory_order_acquire);
+        int const min_rd = self->remap_min_ordinal.load(std::memory_order_acquire);
+        bool const alias = (from >= 0 && ordinal == from) || (min_rd >= 0 && ordinal >= min_rd);
+        int const target = alias ? self->remap_to.load(std::memory_order_relaxed) : ordinal;
+        return self->_hook.original()(device, target);
       });
   }
 
-  decltype(cuDeviceGet)* _original{nullptr};
-  inline static ScopedDeviceGetFault* _active{nullptr};
+ private:
   inline static thread_local int _last_ordinal{-1};
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::DeviceGet, ScopedDeviceGetFault>;
+  Hook _hook{this};
 };
 
-class ScopedDevicePrimaryCtxRetainFault {
- public:
-  ScopedDevicePrimaryCtxRetainFault()
-  {
-    assert(_active == nullptr && "nested ScopedDevicePrimaryCtxRetainFault is not supported");
-    auto& cuda                  = kvikio::cudaAPI::instance();
-    _original                   = cuda.DevicePrimaryCtxRetain;
-    _active                     = this;
-    cuda.DevicePrimaryCtxRetain = &trampoline;
-  }
-
-  ~ScopedDevicePrimaryCtxRetainFault()
-  {
-    kvikio::cudaAPI::instance().DevicePrimaryCtxRetain = _original;
-    _active                                            = nullptr;
-  }
-
-  ScopedDevicePrimaryCtxRetainFault(ScopedDevicePrimaryCtxRetainFault const&)            = delete;
-  ScopedDevicePrimaryCtxRetainFault& operator=(ScopedDevicePrimaryCtxRetainFault const&) = delete;
-
-  /// Optional per-ordinal context substitution (paired with `ScopedDeviceGetFault`) so single-GPU
-  /// tests can assign two distinct real `CUcontext` handles to synthetic ordinals while keeping
-  /// underlying primary-context retain/release refcounts 1:1 balanced.
+struct ScopedDevicePrimaryCtxRetainFault {
   std::atomic<int> override_ordinal{-1};
   std::atomic<std::uintptr_t> override_ctx{0};
+  std::atomic<std::size_t> success_calls{0};
   CudaFaultScript script{};
 
- private:
   static CUresult CUDAAPI trampoline(CUcontext* pctx, CUdevice dev)
   {
-    auto* const self = _active;
-    return self->script.invoke(
-      reinterpret_cast<void const*>(static_cast<std::uintptr_t>(dev)), [&] {
-        auto const rc = self->_original(pctx, dev);
+    auto* const self = Hook::active();
+    auto const rc =
+      self->script.invoke(reinterpret_cast<void const*>(static_cast<std::uintptr_t>(dev)), [&] {
+        auto const r  = self->_hook.original()(pctx, dev);
         int const ord = self->override_ordinal.load(std::memory_order_acquire);
-        if (rc == CUDA_SUCCESS && pctx != nullptr && ord >= 0 &&
+        if (r == CUDA_SUCCESS && pctx != nullptr && ord >= 0 &&
             ScopedDeviceGetFault::last_ordinal_on_thread() == ord) {
           auto const ov = self->override_ctx.load(std::memory_order_relaxed);
           if (ov != 0) { *pctx = reinterpret_cast<CUcontext>(ov); }
         }
-        return rc;
+        return r;
       });
+    if (rc == CUDA_SUCCESS) { self->success_calls.fetch_add(1, std::memory_order_release); }
+    return rc;
   }
-
-  decltype(cuDevicePrimaryCtxRetain)* _original{nullptr};
-  inline static ScopedDevicePrimaryCtxRetainFault* _active{nullptr};
-};
-
-class ScopedDevicePrimaryCtxReleaseFault {
- public:
-  ScopedDevicePrimaryCtxReleaseFault()
-  {
-    assert(_active == nullptr && "nested ScopedDevicePrimaryCtxReleaseFault is not supported");
-    auto& cuda                   = kvikio::cudaAPI::instance();
-    _original                    = cuda.DevicePrimaryCtxRelease;
-    _active                      = this;
-    cuda.DevicePrimaryCtxRelease = &trampoline;
-  }
-
-  ~ScopedDevicePrimaryCtxReleaseFault()
-  {
-    kvikio::cudaAPI::instance().DevicePrimaryCtxRelease = _original;
-    _active                                             = nullptr;
-  }
-
-  ScopedDevicePrimaryCtxReleaseFault(ScopedDevicePrimaryCtxReleaseFault const&)            = delete;
-  ScopedDevicePrimaryCtxReleaseFault& operator=(ScopedDevicePrimaryCtxReleaseFault const&) = delete;
-
-  CudaFaultScript script{};
 
  private:
-  static CUresult CUDAAPI trampoline(CUdevice dev)
-  {
-    auto* const self = _active;
-    return self->script.invoke(reinterpret_cast<void const*>(static_cast<std::uintptr_t>(dev)),
-                               [&] { return self->_original(dev); });
-  }
-
-  decltype(cuDevicePrimaryCtxRelease)* _original{nullptr};
-  inline static ScopedDevicePrimaryCtxReleaseFault* _active{nullptr};
+  using Hook =
+    CudaApiHookGuard<&kvikio::cudaAPI::DevicePrimaryCtxRetain, ScopedDevicePrimaryCtxRetainFault>;
+  Hook _hook{this};
 };
 
-class ScopedEventCreateFault {
- public:
-  ScopedEventCreateFault()
+struct ScopedDevicePrimaryCtxReleaseFault {
+  CudaFaultScript script{};
+  std::atomic<int>* order_seq{nullptr};
+  std::atomic<int> first_seq{0};
+  std::atomic<int> last_seq{0};
+
+  static CUresult CUDAAPI trampoline(CUdevice dev)
   {
-    assert(_active == nullptr && "nested ScopedEventCreateFault is not supported");
-    auto& cuda       = kvikio::cudaAPI::instance();
-    _original        = cuda.EventCreate;
-    _active          = this;
-    cuda.EventCreate = &trampoline;
+    auto* const self = Hook::active();
+    if (auto* const seq = self->order_seq; seq != nullptr) {
+      int const s  = seq->fetch_add(1, std::memory_order_acq_rel) + 1;
+      int expected = 0;
+      (void)self->first_seq.compare_exchange_strong(expected, s, std::memory_order_acq_rel);
+      self->last_seq.store(s, std::memory_order_release);
+    }
+    return self->script.invoke(reinterpret_cast<void const*>(static_cast<std::uintptr_t>(dev)),
+                               [&] { return self->_hook.original()(dev); });
   }
 
-  ~ScopedEventCreateFault()
-  {
-    kvikio::cudaAPI::instance().EventCreate = _original;
-    _active                                 = nullptr;
-  }
+ private:
+  using Hook =
+    CudaApiHookGuard<&kvikio::cudaAPI::DevicePrimaryCtxRelease, ScopedDevicePrimaryCtxReleaseFault>;
+  Hook _hook{this};
+};
 
-  ScopedEventCreateFault(ScopedEventCreateFault const&)            = delete;
-  ScopedEventCreateFault& operator=(ScopedEventCreateFault const&) = delete;
-
+struct ScopedEventCreateFault {
   CudaFaultScript script{};
   std::atomic<std::uintptr_t> last_ctx{0};
   std::atomic<int> last_device{-1};
@@ -515,10 +365,9 @@ class ScopedEventCreateFault {
   std::atomic<std::size_t> watch_ctx_hits{0};
   std::atomic<std::uintptr_t> last_created_event{0};
 
- private:
   static CUresult CUDAAPI trampoline(CUevent* ph_event, unsigned int flags)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     auto& cuda       = kvikio::cudaAPI::instance();
     CUcontext cur{nullptr};
     (void)cuda.CtxGetCurrent(&cur);
@@ -535,7 +384,8 @@ class ScopedEventCreateFault {
     }
     self->last_ctx.store(reinterpret_cast<std::uintptr_t>(cur), std::memory_order_relaxed);
     self->last_device.store(cur_dev_val, std::memory_order_relaxed);
-    auto const rc = self->script.invoke(cur, [&] { return self->_original(ph_event, flags); });
+    auto const rc =
+      self->script.invoke(cur, [&] { return self->_hook.original()(ph_event, flags); });
     self->last_rc.store(static_cast<int>(rc), std::memory_order_release);
     if (rc == CUDA_SUCCESS) {
       if (ph_event != nullptr) {
@@ -550,44 +400,22 @@ class ScopedEventCreateFault {
     return rc;
   }
 
-  decltype(cuEventCreate)* _original{nullptr};
-  inline static ScopedEventCreateFault* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::EventCreate, ScopedEventCreateFault>;
+  Hook _hook{this};
 };
 
-class ScopedMemHostGetDevicePointerFault {
- public:
-  ScopedMemHostGetDevicePointerFault()
-  {
-    assert(_active == nullptr && "nested ScopedMemHostGetDevicePointerFault is not supported");
-    auto& cuda                   = kvikio::cudaAPI::instance();
-    _original                    = cuda.MemHostGetDevicePointer;
-    _active                      = this;
-    cuda.MemHostGetDevicePointer = &trampoline;
-  }
-
-  ~ScopedMemHostGetDevicePointerFault()
-  {
-    kvikio::cudaAPI::instance().MemHostGetDevicePointer = _original;
-    _active                                             = nullptr;
-  }
-
-  ScopedMemHostGetDevicePointerFault(ScopedMemHostGetDevicePointerFault const&)            = delete;
-  ScopedMemHostGetDevicePointerFault& operator=(ScopedMemHostGetDevicePointerFault const&) = delete;
-
-  /// When non-zero and `host_ptr >= perturb_from` (and `< perturb_end` when `perturb_end != 0`),
-  /// add `perturb_delta` to the returned device pointer to simulate discontinuous device mappings
-  /// across stitched registrations without perturbing unrelated staging buffers.
+struct ScopedMemHostGetDevicePointerFault {
   std::atomic<std::uintptr_t> perturb_from{0};
   std::atomic<std::uintptr_t> perturb_end{0};
   std::atomic<std::uintptr_t> perturb_delta{0};
   CudaFaultScript script{};
 
- private:
   static CUresult CUDAAPI trampoline(CUdeviceptr* pdptr, void* p, unsigned int flags)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     return self->script.invoke(p, [&] {
-      auto const rc   = self->_original(pdptr, p, flags);
+      auto const rc   = self->_hook.original()(pdptr, p, flags);
       auto const from = self->perturb_from.load(std::memory_order_acquire);
       auto const end  = self->perturb_end.load(std::memory_order_acquire);
       auto const addr = reinterpret_cast<std::uintptr_t>(p);
@@ -599,42 +427,22 @@ class ScopedMemHostGetDevicePointerFault {
     });
   }
 
-  decltype(cuMemHostGetDevicePointer)* _original{nullptr};
-  inline static ScopedMemHostGetDevicePointerFault* _active{nullptr};
+ private:
+  using Hook =
+    CudaApiHookGuard<&kvikio::cudaAPI::MemHostGetDevicePointer, ScopedMemHostGetDevicePointerFault>;
+  Hook _hook{this};
 };
 
-class ScopedMemHostGetFlagsFault {
- public:
-  ScopedMemHostGetFlagsFault()
-  {
-    assert(_active == nullptr && "nested ScopedMemHostGetFlagsFault is not supported");
-    auto& cuda           = kvikio::cudaAPI::instance();
-    _original            = cuda.MemHostGetFlags;
-    _active              = this;
-    cuda.MemHostGetFlags = &trampoline;
-  }
-
-  ~ScopedMemHostGetFlagsFault()
-  {
-    kvikio::cudaAPI::instance().MemHostGetFlags = _original;
-    _active                                     = nullptr;
-  }
-
-  ScopedMemHostGetFlagsFault(ScopedMemHostGetFlagsFault const&)            = delete;
-  ScopedMemHostGetFlagsFault& operator=(ScopedMemHostGetFlagsFault const&) = delete;
-
-  /// When non-zero and `host_ptr >= clear_from`, clear `clear_mask` bits from the returned flags
-  /// (e.g., to simulate non-DEVICEMAP pages on UVA systems where CUDA implicitly sets DEVICEMAP).
+struct ScopedMemHostGetFlagsFault {
   std::atomic<std::uintptr_t> clear_from{0};
   std::atomic<unsigned int> clear_mask{0};
   CudaFaultScript script{};
 
- private:
   static CUresult CUDAAPI trampoline(unsigned int* pflags, void* p)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     return self->script.invoke(p, [&] {
-      auto const rc   = self->_original(pflags, p);
+      auto const rc   = self->_hook.original()(pflags, p);
       auto const from = self->clear_from.load(std::memory_order_acquire);
       if (rc == CUDA_SUCCESS && pflags != nullptr && from != 0 &&
           reinterpret_cast<std::uintptr_t>(p) >= from) {
@@ -644,43 +452,22 @@ class ScopedMemHostGetFlagsFault {
     });
   }
 
-  decltype(cuMemHostGetFlags)* _original{nullptr};
-  inline static ScopedMemHostGetFlagsFault* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::MemHostGetFlags, ScopedMemHostGetFlagsFault>;
+  Hook _hook{this};
 };
 
-class ScopedStreamIsCapturingFault {
- public:
-  ScopedStreamIsCapturingFault()
-  {
-    assert(_active == nullptr && "nested ScopedStreamIsCapturingFault is not supported");
-    auto& cuda             = kvikio::cudaAPI::instance();
-    _original              = cuda.StreamIsCapturing;
-    _active                = this;
-    cuda.StreamIsCapturing = &trampoline;
-  }
-
-  ~ScopedStreamIsCapturingFault()
-  {
-    kvikio::cudaAPI::instance().StreamIsCapturing = _original;
-    _active                                       = nullptr;
-  }
-
-  ScopedStreamIsCapturingFault(ScopedStreamIsCapturingFault const&)            = delete;
-  ScopedStreamIsCapturingFault& operator=(ScopedStreamIsCapturingFault const&) = delete;
-
-  /// When `>= 0` and the real call returns `CUDA_SUCCESS`, overwrite `*capture_status` for
-  /// streams matching `script.target_handle` (or any stream when `target_handle == 0`).
+struct ScopedStreamIsCapturingFault {
   std::atomic<int> override_status{-1};
   CudaFaultScript script{};
 
- private:
   static CUresult CUDAAPI trampoline(CUstream stream, CUstreamCaptureStatus* capture_status)
   {
-    auto* const self   = _active;
+    auto* const self   = Hook::active();
     auto const filter  = self->script.target_handle.load(std::memory_order_acquire);
     bool const matches = (filter == 0 || reinterpret_cast<std::uintptr_t>(stream) == filter);
     return self->script.invoke(stream, [&] {
-      auto const rc = self->_original(stream, capture_status);
+      auto const rc = self->_hook.original()(stream, capture_status);
       int const ov  = self->override_status.load(std::memory_order_acquire);
       if (rc == CUDA_SUCCESS && matches && ov >= 0 && capture_status != nullptr) {
         *capture_status = static_cast<CUstreamCaptureStatus>(ov);
@@ -689,30 +476,12 @@ class ScopedStreamIsCapturingFault {
     });
   }
 
-  decltype(cuStreamIsCapturing)* _original{nullptr};
-  inline static ScopedStreamIsCapturingFault* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::StreamIsCapturing, ScopedStreamIsCapturingFault>;
+  Hook _hook{this};
 };
 
-class ScopedMemcpyAsyncFault {
- public:
-  ScopedMemcpyAsyncFault()
-  {
-    assert(_active == nullptr && "nested ScopedMemcpyAsyncFault is not supported");
-    auto& cuda       = kvikio::cudaAPI::instance();
-    _original        = cuda.MemcpyAsync;
-    _active          = this;
-    cuda.MemcpyAsync = &trampoline;
-  }
-
-  ~ScopedMemcpyAsyncFault()
-  {
-    kvikio::cudaAPI::instance().MemcpyAsync = _original;
-    _active                                 = nullptr;
-  }
-
-  ScopedMemcpyAsyncFault(ScopedMemcpyAsyncFault const&)            = delete;
-  ScopedMemcpyAsyncFault& operator=(ScopedMemcpyAsyncFault const&) = delete;
-
+struct ScopedMemcpyAsyncFault {
   CudaFaultScript script{};
   SrcRangeObserver src_observer{};
   std::atomic<std::uintptr_t> watch_ctx{0};
@@ -720,13 +489,12 @@ class ScopedMemcpyAsyncFault {
   std::atomic<std::uintptr_t> last_ctx{0};
   std::atomic<std::uintptr_t> last_stream{0};
 
- private:
   static CUresult CUDAAPI trampoline(CUdeviceptr dst,
                                      CUdeviceptr src,
                                      std::size_t bytes,
                                      CUstream stream)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     CUcontext cur{nullptr};
     (void)kvikio::cudaAPI::instance().CtxGetCurrent(&cur);
     auto const cur_addr = reinterpret_cast<std::uintptr_t>(cur);
@@ -735,13 +503,16 @@ class ScopedMemcpyAsyncFault {
     auto const w = self->watch_ctx.load(std::memory_order_acquire);
     if (w != 0 && cur_addr == w) { self->watch_ctx_hits.fetch_add(1, std::memory_order_acq_rel); }
     self->src_observer.observe(src, bytes);
-    return self->script.invoke(stream, [&] { return self->_original(dst, src, bytes, stream); });
+    return self->script.invoke(stream,
+                               [&] { return self->_hook.original()(dst, src, bytes, stream); });
   }
 
-  decltype(cuMemcpyAsync)* _original{nullptr};
-  inline static ScopedMemcpyAsyncFault* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::MemcpyAsync, ScopedMemcpyAsyncFault>;
+  Hook _hook{this};
 };
 
+/// RAII hook for `cudaAPI::MemcpyBatchAsync` (`AnyCallable`, dual CUDA 12.8 / 13.0 signatures).
 class ScopedMemcpyBatchAsyncFault {
  public:
   ScopedMemcpyBatchAsyncFault() : _original{kvikio::cudaAPI::instance().MemcpyBatchAsync}
@@ -751,7 +522,6 @@ class ScopedMemcpyBatchAsyncFault {
     auto* const script_ptr = &script;
     auto* const obs_ptr    = &src_observer;
     auto* const orig_ptr   = &_original;
-#if CUDA_VERSION >= 13000
     kvikio::cudaAPI::instance().MemcpyBatchAsync.set(
       [script_ptr, obs_ptr, orig_ptr](CUdeviceptr* dsts,
                                       CUdeviceptr* srcs,
@@ -760,34 +530,27 @@ class ScopedMemcpyBatchAsyncFault {
                                       CUmemcpyAttributes* attrs,
                                       std::size_t* attrs_idxs,
                                       std::size_t num_attrs,
-                                      CUstream stream) -> CUresult {
-        for (std::size_t i = 0; i < num_copies; ++i) {
-          obs_ptr->observe(srcs[i], sizes[i]);
-        }
-        return script_ptr->invoke(stream, [&] {
-          return (*orig_ptr)(dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, stream);
-        });
-      });
-#else
-    kvikio::cudaAPI::instance().MemcpyBatchAsync.set(
-      [script_ptr, obs_ptr, orig_ptr](CUdeviceptr* dsts,
-                                      CUdeviceptr* srcs,
-                                      std::size_t* sizes,
-                                      std::size_t num_copies,
-                                      CUmemcpyAttributes* attrs,
-                                      std::size_t* attrs_idxs,
-                                      std::size_t num_attrs,
+#if CUDA_VERSION < 13000
                                       std::size_t* fail_idx,
+#endif
                                       CUstream stream) -> CUresult {
         for (std::size_t i = 0; i < num_copies; ++i) {
           obs_ptr->observe(srcs[i], sizes[i]);
         }
         return script_ptr->invoke(stream, [&] {
-          return (*orig_ptr)(
-            dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, fail_idx, stream);
+          return (*orig_ptr)(dsts,
+                             srcs,
+                             sizes,
+                             num_copies,
+                             attrs,
+                             attrs_idxs,
+                             num_attrs,
+#if CUDA_VERSION < 13000
+                             fail_idx,
+#endif
+                             stream);
         });
       });
-#endif
 #endif
   }
 
@@ -797,8 +560,6 @@ class ScopedMemcpyBatchAsyncFault {
   ScopedMemcpyBatchAsyncFault& operator=(ScopedMemcpyBatchAsyncFault const&) = delete;
 
   [[nodiscard]] bool has_batch_api() const noexcept { return static_cast<bool>(_original); }
-
-  /// Temporarily clear `MemcpyBatchAsync` so the reactor falls back to `cuMemcpyAsync` loops.
   void disable_batch_api() { kvikio::cudaAPI::instance().MemcpyBatchAsync.reset(); }
 
   CudaFaultScript script{};
@@ -809,8 +570,6 @@ class ScopedMemcpyBatchAsyncFault {
 };
 
 /// Deterministic per-destination event-completion hold for single-worker interleaving tests.
-/// Matches H2D copies by destination GPU address, binds their recorded `CUevent`, and returns
-/// `CUDA_ERROR_NOT_READY` from `cuEventQuery` until the test atomically calls `release(idx)`.
 class ScopedEventHoldFault {
  public:
   static constexpr std::size_t max_entries = 8;
@@ -837,7 +596,6 @@ class ScopedEventHoldFault {
     if (_orig_batch) {
       auto* const self     = this;
       auto* const orig_ptr = &_orig_batch;
-#if CUDA_VERSION >= 13000
       cuda.MemcpyBatchAsync.set([self, orig_ptr](CUdeviceptr* dsts,
                                                  CUdeviceptr* srcs,
                                                  std::size_t* sizes,
@@ -845,25 +603,23 @@ class ScopedEventHoldFault {
                                                  CUmemcpyAttributes* attrs,
                                                  std::size_t* attrs_idxs,
                                                  std::size_t num_attrs,
-                                                 CUstream stream) -> CUresult {
-        self->tag_batch_dsts(dsts, num_copies);
-        return (*orig_ptr)(dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, stream);
-      });
-#else
-      cuda.MemcpyBatchAsync.set([self, orig_ptr](CUdeviceptr* dsts,
-                                                 CUdeviceptr* srcs,
-                                                 std::size_t* sizes,
-                                                 std::size_t num_copies,
-                                                 CUmemcpyAttributes* attrs,
-                                                 std::size_t* attrs_idxs,
-                                                 std::size_t num_attrs,
+#if CUDA_VERSION < 13000
                                                  std::size_t* fail_idx,
+#endif
                                                  CUstream stream) -> CUresult {
         self->tag_batch_dsts(dsts, num_copies);
-        return (*orig_ptr)(
-          dsts, srcs, sizes, num_copies, attrs, attrs_idxs, num_attrs, fail_idx, stream);
-      });
+        return (*orig_ptr)(dsts,
+                           srcs,
+                           sizes,
+                           num_copies,
+                           attrs,
+                           attrs_idxs,
+                           num_attrs,
+#if CUDA_VERSION < 13000
+                           fail_idx,
 #endif
+                           stream);
+      });
     }
 #endif
   }
@@ -932,9 +688,8 @@ class ScopedEventHoldFault {
                                             std::size_t bytes,
                                             CUstream stream)
   {
-    auto* const self = _active;
-    self->tag_single_dst(dst);
-    return self->_orig_memcpy(dst, src, bytes, stream);
+    _active->tag_single_dst(dst);
+    return _active->_orig_memcpy(dst, src, bytes, stream);
   }
 
   static CUresult CUDAAPI record_trampoline(CUevent ev, CUstream stream)
@@ -971,37 +726,23 @@ class ScopedEventHoldFault {
   inline static ScopedEventHoldFault* _active{nullptr};
 };
 
-class ScopedEventDestroyObserver {
- public:
-  ScopedEventDestroyObserver()
-  {
-    assert(_active == nullptr && "nested ScopedEventDestroyObserver is not supported");
-    auto& cuda        = kvikio::cudaAPI::instance();
-    _original         = cuda.EventDestroy;
-    _active           = this;
-    cuda.EventDestroy = &trampoline;
-  }
-
-  ~ScopedEventDestroyObserver()
-  {
-    kvikio::cudaAPI::instance().EventDestroy = _original;
-    _active                                  = nullptr;
-  }
-
-  ScopedEventDestroyObserver(ScopedEventDestroyObserver const&)            = delete;
-  ScopedEventDestroyObserver& operator=(ScopedEventDestroyObserver const&) = delete;
-
+struct ScopedEventDestroyObserver {
   std::atomic<std::size_t> total_calls{0};
   std::atomic<std::uintptr_t> watch_ctx{0};
   std::atomic<std::size_t> watch_ctx_hits{0};
   std::atomic<std::uintptr_t> watch_event{0};
   std::atomic<std::size_t> watch_event_hits{0};
+  std::atomic<int>* order_seq{nullptr};
+  std::atomic<int> last_seq{0};
 
- private:
   static CUresult CUDAAPI trampoline(CUevent ev)
   {
-    auto* const self = _active;
+    auto* const self = Hook::active();
     self->total_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (auto* const seq = self->order_seq; seq != nullptr) {
+      self->last_seq.store(seq->fetch_add(1, std::memory_order_acq_rel) + 1,
+                           std::memory_order_release);
+    }
     CUcontext cur{nullptr};
     (void)kvikio::cudaAPI::instance().CtxGetCurrent(&cur);
     auto const wc = self->watch_ctx.load(std::memory_order_acquire);
@@ -1012,11 +753,12 @@ class ScopedEventDestroyObserver {
     if (we != 0 && reinterpret_cast<std::uintptr_t>(ev) == we) {
       self->watch_event_hits.fetch_add(1, std::memory_order_acq_rel);
     }
-    return self->_original(ev);
+    return self->_hook.original()(ev);
   }
 
-  decltype(cuEventDestroy)* _original{nullptr};
-  inline static ScopedEventDestroyObserver* _active{nullptr};
+ private:
+  using Hook = CudaApiHookGuard<&kvikio::cudaAPI::EventDestroy, ScopedEventDestroyObserver>;
+  Hook _hook{this};
 };
 
 }  // namespace kvikio::test

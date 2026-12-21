@@ -4,8 +4,8 @@
  */
 #pragma once
 
-#include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -18,174 +18,85 @@
 #include <thread>
 #include <vector>
 
-#include <cuda.h>
-
 #include "experimental/intrusive_mpsc_queue.hpp"
 #include "experimental/io_uring/io_uring_planner.hpp"
 #include "experimental/local_file.hpp"
 #include "experimental/request.hpp"
 #include "experimental/transport.hpp"
 
-namespace kvikio {
-class cudaAPI;
-}  // namespace kvikio
-
 namespace kvikio::experimental::detail {
 
 /// Matches the reactor's default in-flight slot cap (64).
 inline constexpr std::size_t max_slices_per_pass = 64;
 
-/// Worker-private, lock-free cache of retained primary CUDA contexts (zero mutexes, zero hot-path
-/// heap allocations). Uses single-call `cuCtxSetCurrent` / `cuCtxSetCurrent(nullptr)` uniformly on
-/// the reactor worker thread so context stack depth stays 0 or 1, tracks pin counts for live DMA
-/// slots to protect active primary contexts from cache eviction, and tracks temporary bindings to
-/// caller-owned non-primary contexts without retaining or caching them.
-class WorkerCudaContextCache {
+/// O(1), zero-allocation tracker for uncounted LOW-priority preemption marks.
+/// Reuses `RequestNode::quantum_ops_used` (unused by FIFO LOW nodes) as a per-node epoch tag so
+/// any number of concurrent non-grant LOW bypass nodes are tracked accurately with `uint32_t`
+/// wrap-around protection.
+class LowPreemptTracker {
  public:
-  static constexpr std::size_t max_cached_devices = 32;
-
-  /// Callback invoked immediately before evicting an unpinned cached primary context entry so the
-  /// worker can destroy same-generation cached events before `cuDevicePrimaryCtxRelease`.
-  using EvictCallback = void (*)(void* user_data, int device_id, CUcontext ctx) noexcept;
-
-  struct BindResult {
-    CUresult rc{CUDA_SUCCESS};
-    /// True only when binding proved the target context or the CUDA driver is irrecoverably dead
-    /// (`is_driver_dead_cuda_error(rc)` or `cuEventCreate` probe ON verified-current `target_ctx`
-    /// confirmed `911`/dead; for non-slot `bind()`/`retain_primary()`,
-    /// `is_context_dead_cuda_error`). NEVER true for unverified `709`/`201`/unprobed `911` in
-    /// `bind_slot_context()`.
-    bool target_context_dead{false};
-    CUcontext ctx{nullptr};
-    CUdevice device{0};
-  };
-
-  struct ProbeResult {
-    bool dead{false};
-    CUresult terminal_rc{CUDA_SUCCESS};
-  };
-
-  WorkerCudaContextCache()                                         = default;
-  WorkerCudaContextCache(WorkerCudaContextCache const&)            = delete;
-  WorkerCudaContextCache& operator=(WorkerCudaContextCache const&) = delete;
-  ~WorkerCudaContextCache() noexcept { release_all(); }
-
-  /// Install a worker-owned eviction callback invoked before `cuDevicePrimaryCtxRelease`.
-  void set_evict_callback(EvictCallback cb, void* user_data) noexcept
+  explicit LowPreemptTracker(std::uint32_t initial_epoch = 1) noexcept
+    : _epoch{initial_epoch == 0 ? 1U : initial_epoch}
   {
-    _evict_cb        = cb;
-    _evict_user_data = user_data;
   }
 
-  /// Record that an inline user callback (`on_chunk_ready`, `set_value`, `set_error`,
-  /// `set_stopped`) ran on the worker thread and may have switched the thread's CUDA context.
-  void mark_user_callback_ran() noexcept { _dirty_after_callback = true; }
+  [[nodiscard]] std::uint32_t epoch() const noexcept { return _epoch; }
+  [[nodiscard]] std::size_t count() const noexcept { return _count; }
 
-  /// Pin a cached primary context while a live DMA slot references it so eviction never releases
-  /// its primary context retain count prematurely.
-  void pin_primary(int device_id, CUcontext ctx) noexcept;
-
-  /// Unpin a cached primary context once a DMA slot finishes releasing its event/copy state.
-  void unpin_primary(int device_id, CUcontext ctx) noexcept;
-
-  /// Clear cached thread-binding metadata (used after an eviction cleanup unbinds the worker).
-  void reset_bound_tracking() noexcept
+  [[nodiscard]] bool is_marked(RequestNode const& node) const noexcept
   {
-    _bound_ctx               = nullptr;
-    _bound_device            = 0;
-    _bound_device_id         = -1;
-    _bound_is_cached_primary = false;
-    _dirty_after_callback    = false;
+    return node.quantum_ops_used == _epoch;
   }
 
-  /// Unbind the currently bound context from this worker thread via `cuCtxSetCurrent(nullptr)`
-  /// without evicting cached primary contexts.
-  void detach_current_binding() noexcept;
-
-  /// Fail-straight detach of a caller-owned non-primary context via a single
-  /// `cuCtxSetCurrent(nullptr)` before emitting ready/terminal callbacks. On non-driver-dead
-  /// failure, leaves `_bound_ctx` intact (never double-pops or retries speculatively) and returns
-  /// the raw `CUresult` for the caller to propagate.
-  [[nodiscard]] CUresult detach_non_primary(CUcontext ctx) noexcept;
-
-  /// Retain and cache the primary context for @p target_device without binding it on this thread.
-  [[nodiscard]] BindResult retain_primary(int target_device) noexcept;
-
-  /// Bind @p target_device's primary context on this worker thread via single-call
-  /// `cuCtxSetCurrent`. When @p verify_current is true or `_dirty_after_callback` is set, verifies
-  /// `cuCtxGetCurrent() == _bound_ctx` and restores it via `cuCtxSetCurrent` if needed.
-  [[nodiscard]] BindResult bind(int target_device, bool verify_current = false) noexcept;
-
-  /// Temporarily bind a caller-owned non-primary context @p target_ctx via `cuCtxSetCurrent`
-  /// (never added to `_entries`, never retained/released).
-  [[nodiscard]] BindResult bind_non_primary(CUcontext target_ctx,
-                                            bool verify_current = false) noexcept;
-
-  /// Strict fail-closed binding for an in-flight `COPYING` slot's exact submission context
-  /// @p target_ctx via single-call `cuCtxSetCurrent(target_ctx)`. Never declares
-  /// `target_context_dead = true` unless the driver itself is globally dead or a `cuEventCreate`
-  /// probe ON verified-current `target_ctx` confirms death/poisoning.
-  [[nodiscard]] BindResult bind_slot_context(CUcontext target_ctx,
-                                             CUdevice target_dev,
-                                             int device_id,
-                                             bool is_primary,
-                                             bool verify_current = false) noexcept;
-
-  /// Probe whether `CUDA_ERROR_EXTERNAL_DEVICE` (911) reflects a poisoned @p expected_ctx versus
-  /// a recoverable error while DMA may still be active. Only probes when `cuCtxGetCurrent()` equals
-  /// @p expected_ctx (zero `cuDeviceGet` calls), and propagates driver-global terminal errors
-  /// (`DEINITIALIZED`, `NOT_INITIALIZED`, `MPS_CLIENT_TERMINATED`) immediately.
-  [[nodiscard]] ProbeResult probe_bound_context_poisoned(kvikio::cudaAPI& cuda,
-                                                         CUcontext expected_ctx) noexcept;
-
-  void release_all() noexcept;
-
-  [[nodiscard]] int bound_device_id() const noexcept { return _bound_device_id; }
-  [[nodiscard]] CUcontext bound_ctx() const noexcept { return _bound_ctx; }
-  [[nodiscard]] std::size_t cached_count() const noexcept { return _count; }
-  [[nodiscard]] CUcontext find_cached(int target_device) const noexcept;
-  [[nodiscard]] bool is_cached(int target_device) const noexcept
+  void mark(RequestNode& node) noexcept
   {
-    return find_cached(target_device) != nullptr;
+    if (node.quantum_ops_used != _epoch) {
+      node.quantum_ops_used = _epoch;
+      ++_count;
+    }
   }
+
+  void clear_mark(RequestNode& node) noexcept
+  {
+    if (node.quantum_ops_used == _epoch) {
+      node.quantum_ops_used = 0;
+      assert(_count > 0);
+      --_count;
+    }
+  }
+
+  void on_consumed_marked() noexcept
+  {
+    assert(_count > 0);
+    --_count;
+  }
+
+  /// Consume all live preemption marks when a HIGH node makes progress. Returns true iff at least
+  /// one LOW node had uncounted non-grant progress since the previous preemption.
+  [[nodiscard]] bool on_high_progress(RequestNode* local_low_head,
+                                      RequestNode* deferred_low_head) noexcept
+  {
+    if (_count == 0) { return false; }
+    _count = 0;
+    ++_epoch;
+    if (_epoch == 0) {
+      _epoch                = 1;
+      auto const clear_list = [](RequestNode* curr) noexcept {
+        for (; curr != nullptr; curr = curr->next) {
+          curr->quantum_ops_used = 0;
+        }
+      };
+      clear_list(local_low_head);
+      clear_list(deferred_low_head);
+    }
+    return true;
+  }
+
+  void reset_empty() noexcept { _count = 0; }
 
  private:
-  struct Entry {
-    int device_id{-1};
-    CUdevice device{0};
-    CUcontext ctx{nullptr};
-    std::size_t retain_count{0};
-    std::size_t pin_count{0};
-  };
-
-  struct RetainResult {
-    CUresult rc{CUDA_SUCCESS};
-    CUcontext ctx{nullptr};
-    CUdevice device{0};
-  };
-
-  void clear_cache_without_release() noexcept;
-  [[nodiscard]] bool cache_retained(kvikio::cudaAPI* cuda,
-                                    int target_device,
-                                    CUdevice device,
-                                    CUcontext ctx) noexcept;
-  [[nodiscard]] Entry* find_entry_mut(int target_device) noexcept;
-  [[nodiscard]] Entry const* find_entry(int target_device) const noexcept;
-  [[nodiscard]] bool matches_cached_primary(int device_id, CUcontext ctx) const noexcept;
-  [[nodiscard]] RetainResult retain_cached(kvikio::cudaAPI* cuda, int target_device) noexcept;
-  [[nodiscard]] CUresult verify_or_restore_bound(kvikio::cudaAPI* cuda,
-                                                 CUcontext expected_ctx) noexcept;
-
-  std::array<Entry, max_cached_devices> _entries{};
+  std::uint32_t _epoch{1};
   std::size_t _count{0};
-  CUcontext _bound_ctx{nullptr};
-  CUdevice _bound_device{0};
-  int _bound_device_id{-1};
-  bool _bound_is_cached_primary{false};
-  bool _dirty_after_callback{false};
-  bool _cuda_initialized{false};
-  EvictCallback _evict_cb{nullptr};
-  void* _evict_user_data{nullptr};
 };
 
 struct ReactorConfig {
@@ -194,6 +105,8 @@ struct ReactorConfig {
   std::size_t low_service_interval{4};
   /// Test-only byte cap per read syscall (0 = uncapped).
   std::size_t submission_cap{0};
+  /// Test-only initial LOW preemption epoch (0 uses default 1).
+  std::uint32_t initial_low_preempt_epoch{1};
   /// Target GPU ordinal (-1 for ungrouped or host-only reactors).
   int device_id{-1};
   /// Validated CPU IDs to pin the worker thread to on startup (empty = inherit).
