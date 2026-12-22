@@ -562,11 +562,15 @@ TEST_F(HttpHostReadTest, open_options_and_read_policy_validation)
     open_opts.etag = "\"abc\"";
     EXPECT_THROW((void)ctx.open(url, open_opts), std::invalid_argument);
   }
-  // PARQUET_FOOTER_PROBE alone -> NotImplementedError (Task 6b).
+  // PARQUET_FOOTER_PROBE alone succeeds and retains tail stash bytes.
   {
     kx::OpenOptions open_opts;
     open_opts.open_hint = kx::OpenHint::PARQUET_FOOTER_PROBE;
-    EXPECT_THROW((void)ctx.open(url, open_opts), kx::NotImplementedError);
+    auto const probed   = ctx.open(url, open_opts);
+    EXPECT_EQ(probed.size(), data.size());
+    EXPECT_EQ(probed.retained_bytes(), data.size());
+    EXPECT_TRUE(probed.host_read_is_local(0, data.size()));
+    EXPECT_EQ(ctx.footer_stash_reserved_bytes(), 0U);
   }
   // s3:// without authorizer -> CredentialError.
   {
@@ -600,12 +604,13 @@ TEST_F(HttpHostReadTest, open_options_and_read_policy_validation)
                  std::invalid_argument);
   }
 
-  // Zero-byte slice completes immediately with 0 bytes and 0 GETs.
+  // Zero-byte slice completes immediately with 0 bytes and 0 additional GETs.
   {
-    auto const res = kt::wait_for(ctx.read(obj, kx::ReadSlice{{100, 0}, nullptr}));
+    auto const gets_before = server.get_count();
+    auto const res         = kt::wait_for(ctx.read(obj, kx::ReadSlice{{100, 0}, nullptr}));
     ASSERT_TRUE(res.succeeded()) << res.what();
     EXPECT_EQ(*res.value, 0U);
-    EXPECT_EQ(server.get_count(), 0U);
+    EXPECT_EQ(server.get_count(), gets_before);
   }
 }
 

@@ -220,6 +220,7 @@ struct exchange {
 /// Outcome of one completed exchange.
 struct exchange_result {
   std::error_code ec;
+  http::parse_error parse_error{http::parse_error::none};
   http::response_meta meta{};
   std::string full_etag;
   std::uint64_t body_bytes{0};

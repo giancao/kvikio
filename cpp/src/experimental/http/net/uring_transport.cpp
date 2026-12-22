@@ -2577,21 +2577,24 @@ void uring_transport::finish(std::size_t index, std::error_code ec)
   c.completed_before_cancel = false;
   c.cancel_ec.clear();
   c.primary_error.clear();
-  c.ph               = connection::phase::idle;
-  c.cur              = op::none;
-  bool const had_req = std::exchange(c.has_request, false);
-  auto out_res       = std::move(c.res);
-  auto out_meta      = c.meta;
-  c.res              = exchange_result{};
-  c.meta             = http::response_meta{};
-  c.x                = exchange{};
+  c.ph                       = connection::phase::idle;
+  c.cur                      = op::none;
+  bool const had_req         = std::exchange(c.has_request, false);
+  auto out_res               = std::move(c.res);
+  auto out_meta              = c.meta;
+  auto const out_parse_error = c.parser.last_error();
+  c.parser.reset();
+  c.res  = exchange_result{};
+  c.meta = http::response_meta{};
+  c.x    = exchange{};
   c.tx.clear();
   c.rx_iov.clear();
   c.sink = http::iovec_sink{};
   if (had_req) {
-    out_res.ec     = ec;
-    out_res.meta   = out_meta;
-    out_res.reused = c.reused;
+    out_res.ec          = ec;
+    out_res.parse_error = out_parse_error;
+    out_res.meta        = out_meta;
+    out_res.reused      = c.reused;
     _completed.push_back(completion{index, std::move(out_res)});
   }
 }
