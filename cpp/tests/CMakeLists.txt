@@ -337,12 +337,7 @@ if(_kvikio_build_experimental_io)
       NAME IO_URING_GPU_REACTOR_TEST SOURCES test_io_uring_gpu_reactor.cpp
     )
     target_link_options(
-      IO_URING_GPU_REACTOR_TEST
-      PRIVATE
-      "LINKER:--wrap=io_uring_submit"
-      "LINKER:--wrap=io_uring_submit_and_wait"
-      "LINKER:--wrap=io_uring_submit_and_wait_timeout"
-      "LINKER:--wrap=io_uring_get_events"
+      IO_URING_GPU_REACTOR_TEST PRIVATE "LINKER:--wrap=io_uring_submit_and_wait_timeout"
     )
     set_tests_properties(
       IO_URING_GPU_REACTOR_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 60
@@ -355,7 +350,6 @@ if(_kvikio_build_experimental_io)
     add_dependencies(kvikio_experimental_tests IO_ALLOC_TEST)
 
     kvikio_add_io_whitebox_test(NAME IO_GPU_ALLOC_TEST SOURCES test_io_gpu_alloc.cpp)
-    target_link_options(IO_GPU_ALLOC_TEST PRIVATE "LINKER:--wrap=io_uring_submit")
     set_tests_properties(IO_GPU_ALLOC_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 60)
     add_dependencies(kvikio_experimental_tests IO_GPU_ALLOC_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_GPU_ALLOC_TEST)

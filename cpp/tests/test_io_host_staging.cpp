@@ -159,6 +159,46 @@ TEST(HostStagingPoolTest, external_blocks_partition_evenly_and_retain_owner_life
   EXPECT_TRUE(weak_owner.expired());
 }
 
+TEST(HostStagingPoolTest, ungrouped_device_id_reuses_active_cuda_context_without_touching_gpu0)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+
+  // External blocks with device_id = -1 reuse the caller's active context directly without
+  // probing or retaining GPU 0's primary context.
+  {
+    ExternalStagingSlab slab{2, blk};
+    auto const before_ctx = current_cuda_context();
+    ScopedCudaFault<&kvikio::cudaAPI::DeviceGet> dev_get_cnt;
+    ScopedCudaFault<&kvikio::cudaAPI::DevicePrimaryCtxRetain> retain_cnt;
+    ScopedCudaFault<&kvikio::cudaAPI::CtxPushCurrent> push_cnt;
+
+    auto pool = kd::HostStagingPool::create(slab.options(), /*num_reactors=*/1, /*device_id=*/-1);
+    EXPECT_EQ(pool.total_bytes(), 2U * blk);
+    EXPECT_EQ(current_cuda_context(), before_ctx);
+    EXPECT_EQ(dev_get_cnt.script.total_calls.load(), 0U);
+    EXPECT_EQ(retain_cnt.script.total_calls.load(), 0U);
+    EXPECT_EQ(push_cnt.script.total_calls.load(), 0U);
+  }
+
+  // Self-allocated pool with device_id = -1 resolves the active context's device via
+  // `cuCtxGetDevice` instead of calling `cuDeviceGet(..., 0)`.
+  {
+    kx::HostStagingOptions opts;
+    opts.block_bytes      = blk;
+    opts.budget_bytes     = blk;
+    auto const before_ctx = current_cuda_context();
+    ScopedCudaFault<&kvikio::cudaAPI::DeviceGet> dev_get_cnt;
+
+    auto pool = kd::HostStagingPool::create(opts, /*num_reactors=*/1, /*device_id=*/-1);
+    EXPECT_EQ(pool.total_bytes(), blk);
+    EXPECT_EQ(current_cuda_context(), before_ctx);
+    EXPECT_EQ(dev_get_cnt.script.total_calls.load(), 0U);
+  }
+}
+
 TEST(HostStagingPoolTest, external_blocks_validation_and_endpoint_portable_check)
 {
   if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }

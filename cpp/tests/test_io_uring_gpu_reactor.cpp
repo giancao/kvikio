@@ -50,44 +50,30 @@
 
 namespace {
 
-std::atomic<int> g_wrap_get_events_err{0};
 std::atomic<int> g_wrap_submit_wait_timeout_err{0};
+std::atomic<std::size_t> g_wrap_submit_wait_timeout_calls{0};
 
 }  // namespace
 
 extern "C" {
-int __real_io_uring_submit(struct io_uring* ring);
-int __real_io_uring_submit_and_wait(struct io_uring* ring, unsigned wait_nr);
 int __real_io_uring_submit_and_wait_timeout(struct io_uring* ring,
                                             struct io_uring_cqe** cqe_ptr,
                                             unsigned wait_nr,
                                             struct __kernel_timespec* ts,
                                             sigset_t* sigmask);
-int __real_io_uring_get_events(struct io_uring* ring);
 
-int __wrap_io_uring_submit(struct io_uring* ring) { return __real_io_uring_submit(ring); }
-int __wrap_io_uring_submit_and_wait(struct io_uring* ring, unsigned wait_nr)
-{
-  return __real_io_uring_submit_and_wait(ring, wait_nr);
-}
 int __wrap_io_uring_submit_and_wait_timeout(struct io_uring* ring,
                                             struct io_uring_cqe** cqe_ptr,
                                             unsigned wait_nr,
                                             struct __kernel_timespec* ts,
                                             sigset_t* sigmask)
 {
+  g_wrap_submit_wait_timeout_calls.fetch_add(1, std::memory_order_relaxed);
   if (int const err = g_wrap_submit_wait_timeout_err.exchange(0, std::memory_order_acq_rel);
       err != 0) {
     return -err;
   }
   return __real_io_uring_submit_and_wait_timeout(ring, cqe_ptr, wait_nr, ts, sigmask);
-}
-int __wrap_io_uring_get_events(struct io_uring* ring)
-{
-  if (int const err = g_wrap_get_events_err.exchange(0, std::memory_order_acq_rel); err != 0) {
-    return -err;
-  }
-  return __real_io_uring_get_events(ring);
 }
 }
 
@@ -119,6 +105,8 @@ struct DirectRun : kd::RequestCore, kd::SliceObserver {
   std::condition_variable cv;
   bool done{false};
   std::atomic<std::size_t> terminal_count{0};
+  std::atomic<std::size_t>* order_seq{nullptr};
+  std::atomic<std::size_t> finish_order{0};
   std::size_t completed_bytes{0};
   std::exception_ptr error;
   bool stopped{false};
@@ -128,6 +116,10 @@ struct DirectRun : kd::RequestCore, kd::SliceObserver {
 
   void resolved(std::exception_ptr e, bool was_stopped) noexcept override
   {
+    if (order_seq != nullptr) {
+      finish_order.store(order_seq->fetch_add(1, std::memory_order_acq_rel) + 1U,
+                         std::memory_order_release);
+    }
     terminal_count.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard lock(mutex);
     if (was_stopped) {
@@ -213,6 +205,21 @@ struct DirectRun : kd::RequestCore, kd::SliceObserver {
   }
 };
 
+/// RAII helper redirecting synthetic GPU ordinal 64 to real GPU 0 to exercise the uncached
+/// `slot_owned` primary-context path on single-GPU hosts.
+struct ScopedDeviceGetRedirect {
+  kvikio::cudaAPI& api;
+  decltype(kvikio::cudaAPI::DeviceGet) saved;
+  static inline decltype(kvikio::cudaAPI::DeviceGet) s_real{nullptr};
+  explicit ScopedDeviceGetRedirect(kvikio::cudaAPI& a) : api{a}, saved{a.DeviceGet}
+  {
+    s_real = saved;
+    api.DeviceGet =
+      +[](CUdevice* d, int ordinal) -> CUresult { return s_real(d, ordinal == 64 ? 0 : ordinal); };
+  }
+  ~ScopedDeviceGetRedirect() { api.DeviceGet = saved; }
+};
+
 class IoUringGpuReactorTest : public ::testing::Test {
  protected:
   void SetUp() override
@@ -296,15 +303,10 @@ TEST_F(IoUringGpuReactorTest, worker_cuda_context_cache_modes_overflow_and_drive
     EXPECT_FALSE(acq0.slot_owned);
     EXPECT_EQ(ungrouped.cached_count(), 1U);
 
-    // Redirect synthetic ordinal 64 to real GPU 0 to exercise the uncached `slot_owned` path.
-    auto* const real_device_get              = cuda.DeviceGet;
-    static decltype(cuda.DeviceGet) s_devget = nullptr;
-    s_devget                                 = real_device_get;
-    cuda.DeviceGet                           = +[](CUdevice* dev, int ordinal) -> CUresult {
-      return s_devget(dev, ordinal == 64 ? 0 : ordinal);
-    };
-    auto const acq64 = ungrouped.acquire_primary(64);
-    cuda.DeviceGet   = real_device_get;
+    auto const acq64 = [&] {
+      ScopedDeviceGetRedirect redirect{cuda};
+      return ungrouped.acquire_primary(64);
+    }();
     ASSERT_EQ(acq64.rc, CUDA_SUCCESS);
     EXPECT_TRUE(acq64.slot_owned);
     EXPECT_EQ(ungrouped.cached_count(), 1U);  // Did not grow direct cache.
@@ -671,7 +673,7 @@ TEST_F(IoUringGpuReactorTest, independent_progress_backpressure_null_observer_an
 
     gate.enqueue_on(gated_stream.stream);
 
-    // Pure-device 2-slice read with `pass_observer = false` (F06: must use 0 pool nodes).
+    // Pure-device 2-slice read with `pass_observer = false` must use 0 pool nodes.
     std::array<kx::ReadSlice, 2> const pure_slices{
       kx::ReadSlice{{0, blk}, nullptr, {}, dev1.data(), 1},
       kx::ReadSlice{{blk, blk}, nullptr, {}, static_cast<std::uint8_t*>(dev1.data()) + blk, 2},
@@ -836,7 +838,18 @@ TEST_F(IoUringGpuReactorTest, independent_progress_backpressure_null_observer_an
     std::array<kx::ReadSlice, 1> const pure{kx::ReadSlice{{0, blk}, nullptr, {}, dev.data(), 1}};
     run.submit_to(reactor, *lf, pure, stream.stream);
     ASSERT_TRUE(gate.wait_entered());
-    ASSERT_TRUE(wait_until([&] { return eq_cnt.script.total_calls.load() >= 1U; }));
+    ASSERT_TRUE(wait_until([&] { return eq_cnt.script.total_calls.load() >= 2U; }));
+
+    // Steady-state polling with 1 COPYING slot behind StreamGate invokes `poll_copy_completions()`
+    // once per `wait_cqe_timeout` wakeup (1:1 ratio, not 2:1).
+    auto const w0  = g_wrap_submit_wait_timeout_calls.load(std::memory_order_relaxed);
+    auto const eq0 = eq_cnt.script.total_calls.load(std::memory_order_relaxed);
+    ASSERT_TRUE(wait_until([&] {
+      return g_wrap_submit_wait_timeout_calls.load(std::memory_order_relaxed) - w0 >= 20U;
+    }));
+    auto const dw  = g_wrap_submit_wait_timeout_calls.load(std::memory_order_relaxed) - w0;
+    auto const deq = eq_cnt.script.total_calls.load(std::memory_order_relaxed) - eq0;
+    EXPECT_LE(deq, dw + 2U);
 
     g_wrap_submit_wait_timeout_err.store(EIO, std::memory_order_release);
     ASSERT_TRUE(wait_until(
@@ -852,21 +865,29 @@ TEST_F(IoUringGpuReactorTest, independent_progress_backpressure_null_observer_an
     EXPECT_TRUE(holds_pattern(host.data(), 0, blk));
   }
 
-  // (e) LOW-priority head stalled on staging under trigger_grant: runnable HIGH still finishes
-  //     and a stalled LOW head does not lose its grant or FIFO order to a non-head LOW request.
+  // (e) LOW-priority head stalled on staging under armed trigger_grant: runnable HIGH still
+  //     finishes, non-head LOW bypasses without stealing `low_service_grants`, and dual stalled
+  //     LOW device requests preserve strict FIFO order once staging frees.
   {
     ExternalStagingSlab slab{1, blk};
     ScopedDeviceBuffer dev_hold{blk};
-    ScopedDeviceBuffer dev_low{blk};
+    ScopedDeviceBuffer dev_low_head{blk};
+    ScopedDeviceBuffer dev_low_tail{blk};
+    AlignedBuffer host_high_turn{blk, 0xEE};
     AlignedBuffer host_high{blk, 0xEE};
     AlignedBuffer host_low{blk, 0xEE};
     ScopedStream stream;
     StreamGate gate;
     ScopedCudaFault<&kvikio::cudaAPI::EventQuery> eq_cnt;
+    std::atomic<std::size_t> order_seq{0};
     DirectRun hold_run;
+    DirectRun high_turn_run;
     DirectRun high_run;
     DirectRun low_head_run;
-    DirectRun low_second_run;
+    DirectRun low_tail_run;
+    DirectRun low_bypass_run;
+    low_head_run.order_seq = &order_seq;
+    low_tail_run.order_seq = &order_seq;
 
     kd::ReactorConfig cfg;
     cfg.device_id            = 0;
@@ -887,25 +908,85 @@ TEST_F(IoUringGpuReactorTest, independent_progress_backpressure_null_observer_an
     ASSERT_TRUE(gate.wait_entered());
     ASSERT_TRUE(wait_until([&] { return eq_cnt.script.total_calls.load() >= 1U; }));
 
-    // Submit LOW pure-device (stalls on sole staging block), LOW host-only, and HIGH host-only.
-    std::array<kx::ReadSlice, 1> const low_dev_slice{
-      kx::ReadSlice{{0, blk}, nullptr, {}, dev_low.data(), 2}};
+    // Queue two stalled LOW device requests so `any_low` is true and both sit behind staging.
+    std::array<kx::ReadSlice, 1> const low_head_slice{
+      kx::ReadSlice{{0, blk}, nullptr, {}, dev_low_head.data(), 2}};
+    std::array<kx::ReadSlice, 1> const low_tail_slice{
+      kx::ReadSlice{{0, blk}, nullptr, {}, dev_low_tail.data(), 3}};
+    low_head_run.submit_to(reactor, *lf, low_head_slice, stream.stream, 0, kx::IoPriority::LOW);
+    low_tail_run.submit_to(reactor, *lf, low_tail_slice, stream.stream, 0, kx::IoPriority::LOW);
+    ASSERT_TRUE(wait_until([&] { return reactor.take_gauges().queued_requests >= 2U; }));
+
+    // Complete 1 HIGH turn while LOW is queued -> `_high_turns_over_low >= low_service_interval`,
+    // arming `trigger_grant` for subsequent passes.
+    std::array<kx::ReadSlice, 1> const high_turn_slice{
+      kx::ReadSlice{{0, blk}, host_high_turn.data()}};
+    high_turn_run.submit_to(reactor, *lf, high_turn_slice, nullptr, 0, kx::IoPriority::HIGH);
+    ASSERT_TRUE(high_turn_run.wait());
+    EXPECT_EQ(high_turn_run.error, nullptr);
+
+    // Under armed `trigger_grant` with stalled LOW head, runnable HIGH and non-head LOW host
+    // bypass both complete without consuming `low_service_grants`.
     std::array<kx::ReadSlice, 1> const low_host_slice{kx::ReadSlice{{0, blk}, host_low.data()}};
     std::array<kx::ReadSlice, 1> const high_host_slice{kx::ReadSlice{{0, blk}, host_high.data()}};
-    low_head_run.submit_to(reactor, *lf, low_dev_slice, stream.stream, 0, kx::IoPriority::LOW);
-    low_second_run.submit_to(reactor, *lf, low_host_slice, nullptr, 0, kx::IoPriority::LOW);
+    low_bypass_run.submit_to(reactor, *lf, low_host_slice, nullptr, 0, kx::IoPriority::LOW);
     high_run.submit_to(reactor, *lf, high_host_slice, nullptr, 0, kx::IoPriority::HIGH);
-
     ASSERT_TRUE(high_run.wait());
-    ASSERT_TRUE(low_second_run.wait());
+    ASSERT_TRUE(low_bypass_run.wait());
     EXPECT_EQ(high_run.error, nullptr);
-    EXPECT_EQ(low_second_run.error, nullptr);
+    EXPECT_EQ(low_bypass_run.error, nullptr);
     EXPECT_EQ(low_head_run.terminal_count.load(), 0U);
+    EXPECT_EQ(low_tail_run.terminal_count.load(), 0U);
+    EXPECT_EQ(reactor.take_gauges().low_service_grants, 0U);
 
+    // Release staging: `low_head_run` claims the preserved grant and finishes strictly before
+    // `low_tail_run`.
     gate.release();
     ASSERT_TRUE(hold_run.wait());
     ASSERT_TRUE(low_head_run.wait());
-    reactor.shutdown();
+    ASSERT_TRUE(low_tail_run.wait());
+    EXPECT_GE(reactor.take_gauges().low_service_grants, 1U);
     EXPECT_EQ(low_head_run.error, nullptr);
+    EXPECT_EQ(low_tail_run.error, nullptr);
+    EXPECT_GT(low_head_run.finish_order.load(), 0U);
+    EXPECT_LT(low_head_run.finish_order.load(), low_tail_run.finish_order.load());
+    reactor.shutdown();
+  }
+
+  // (f) Uncached `device_id >= 64` rejected before H2D (`finish_device_copy_invalid_arg`): a fatal
+  //     CUDA error during `cuCtxSetCurrent(nullptr)` detach is escalated rather than masked by
+  //     `std::invalid_argument`.
+  {
+    ExternalStagingSlab slab{1, blk};
+    AlignedBuffer pageable_host{blk, 0xEE};
+    ScopedDeviceBuffer dev{blk};
+    ScopedStream stream;
+    DirectRun run;
+
+    auto& cuda = kvikio::cudaAPI::instance();
+    ScopedDeviceGetRedirect redirect{cuda};
+
+    ScopedCudaFault<&kvikio::cudaAPI::CtxSetCurrent> set_fault;
+    // Call #1 binds primary ctx for device 64; call #2 detaches (`nullptr`) inside
+    // `finish_device_copy_invalid_arg` — run real detach first then return fatal CUDA error.
+    set_fault.script.set_error(
+      CUDA_ERROR_ILLEGAL_ADDRESS, /*max_failures=*/1, /*on_call=*/2, /*run_real_first=*/true);
+
+    kd::ReactorConfig cfg;
+    cfg.device_id           = -1;
+    cfg.staging_blocks      = slab.blocks;
+    cfg.staging_block_bytes = blk;
+    kd::IoUringReactor reactor{cfg, "gpu-invalid-arg-detach"};
+    reactor.start();
+
+    std::array<kx::ReadSlice, 1> const unpinned_dual{
+      kx::ReadSlice{{0, blk}, pageable_host.data(), {}, dev.data(), 7}};
+    run.submit_to(reactor, *lf, unpinned_dual, stream.stream, /*device_id=*/64);
+    ASSERT_TRUE(run.wait());
+    set_fault.script.clear();
+    reactor.shutdown();
+
+    EXPECT_EQ(set_fault.script.injected_calls.load(), 1U);
+    EXPECT_EQ(extract_cuda_error(run.error), CUDA_ERROR_ILLEGAL_ADDRESS);
   }
 }

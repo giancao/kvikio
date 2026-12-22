@@ -137,28 +137,23 @@ int IoUringRing::wait_cqe_timeout(int wake_fd,
   }
   auto const clamped_ns = timeout.count() > 0 ? timeout.count() : 0LL;
   __kernel_timespec ts{};
-  ts.tv_sec  = static_cast<decltype(ts.tv_sec)>(clamped_ns / 1'000'000'000LL);
-  ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(clamped_ns % 1'000'000'000LL);
-  for (;;) {
-    io_uring_cqe* cqe = nullptr;
-    auto const rc     = io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
-    if (rc >= 0 || rc == -ETIME) {
-      if (io_uring_sq_ready(&_ring) != 0) {
-        // Ensure a newly armed wake SQE is submitted before returning so it cannot leak into a
-        // subsequent read submission and skew `_inflight`.
-        auto const flush_rc = io_uring_submit(&_ring);
-        if (flush_rc == -EINTR) continue;
-        if (flush_rc < 0) return -flush_rc;
-        if (io_uring_sq_ready(&_ring) != 0) return EIO;
-      }
-      return 0;
+  ts.tv_sec             = static_cast<decltype(ts.tv_sec)>(clamped_ns / 1'000'000'000LL);
+  ts.tv_nsec            = static_cast<decltype(ts.tv_nsec)>(clamped_ns % 1'000'000'000LL);
+  auto flush_pending_sq = [this]() noexcept -> int {
+    while (io_uring_sq_ready(&_ring) != 0) {
+      // Ensure a newly armed wake SQE is submitted before returning so it cannot leak into a
+      // subsequent read submission and skew `_inflight`.
+      auto const flush_rc = io_uring_submit(&_ring);
+      if (flush_rc == -EINTR) continue;
+      if (flush_rc < 0) return -flush_rc;
+      if (io_uring_sq_ready(&_ring) != 0) return EIO;
     }
-    if (rc == -EINTR) {
-      if (io_uring_sq_ready(&_ring) != 0) continue;
-      return 0;
-    }
-    return -rc;
-  }
+    return 0;
+  };
+  io_uring_cqe* cqe = nullptr;
+  auto const rc     = io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
+  if (rc >= 0 || rc == -ETIME || rc == -EINTR) { return flush_pending_sq(); }
+  return -rc;
 }
 
 int IoUringRing::submit(std::size_t expected,

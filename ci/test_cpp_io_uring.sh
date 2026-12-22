@@ -44,18 +44,55 @@ elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; the
   run_gpu_tests=1
 fi
 
+gpu_count=0
 if [[ "${run_gpu_tests}" == "1" ]]; then
-  rapids-logger "Check GPU usage"
+  gpu_count=$(nvidia-smi -L | grep -c '^GPU ')
+  rapids-logger "Check GPU usage (${gpu_count} GPU(s) detected)"
   nvidia-smi
 fi
 
 assert_no_gpu_skips() {
   local log_file="$1"
   local build_label="$2"
-  if grep -Eq '\[  SKIPPED \]|no CUDA GPU available|io_uring_setup is not allowed here|io_uring unavailable' "${log_file}"; then
-    echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips." >&2
+  if grep -Eq 'Running 0 tests|no CUDA GPU available|io_uring_setup is not allowed here|io_uring unavailable|allocation counting requires' "${log_file}"; then
+    echo "ERROR: experimental_io_gpu tests (${build_label}) ran 0 tests or had forbidden skips." >&2
     exit 1
   fi
+  if [[ "${gpu_count}" -ge 2 ]]; then
+    if grep -Fq '[  SKIPPED ]' "${log_file}"; then
+      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips on ${gpu_count} GPUs." >&2
+      exit 1
+    fi
+  else
+    local unexpected_skips
+    unexpected_skips=$(
+      grep -F '[  SKIPPED ]' "${log_file}" \
+        | grep -Ev '\[  SKIPPED \] [0-9]+ tests?, listed below:' \
+        | grep -Ev '\[  SKIPPED \] IoContextGpuTest\.multi_gpu_grouping_auto_routing_and_cross_device_checks([[:space:]]|$)' \
+        || true
+    )
+    if [[ -n "${unexpected_skips}" ]]; then
+      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips (only multi-GPU test may skip on <2 GPUs):" >&2
+      printf '%s\n' "${unexpected_skips}" >&2
+      exit 1
+    fi
+  fi
+}
+
+run_filtered_gpu_gtest() {
+  local binary="$1"
+  local filter="$2"
+  local log_file="$3"
+  local sub_log
+  sub_log=$(mktemp)
+  "${binary}" --gtest_filter="${filter}" | tee "${sub_log}"
+  cat "${sub_log}" >> "${log_file}"
+  if ! grep -Eq '\[==========\] Running [1-9][0-9]* tests? from [1-9][0-9]* test suite' "${sub_log}"; then
+    echo "ERROR: ${binary} --gtest_filter='${filter}' executed 0 tests." >&2
+    rm -f "${sub_log}"
+    exit 1
+  fi
+  rm -f "${sub_log}"
 }
 
 rapids-logger "Build KvikIO (Release) with io_uring and remote support"
@@ -207,9 +244,10 @@ if [[ "${run_gpu_tests}" == "1" ]]; then
       -E '^IO_GPU_ALLOC_TEST$' \
       | tee "${gpu_ctest_log}"
   LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-    cpp/build-debug/gtests/IO_GPU_ALLOC_TEST \
-      --gtest_filter='IoGpuAllocLifetimeTest.*' \
-      | tee -a "${gpu_ctest_log}"
+    run_filtered_gpu_gtest \
+      cpp/build-debug/gtests/IO_GPU_ALLOC_TEST \
+      'IoGpuAllocLifetimeTest.*' \
+      "${gpu_ctest_log}"
   assert_no_gpu_skips "${gpu_ctest_log}" "Debug"
 fi
 
@@ -258,9 +296,10 @@ if [[ "${run_gpu_tests}" == "1" ]]; then
   ASAN_OPTIONS=detect_leaks=0:protect_shadow_gap=0 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
-    cpp/build-asan/gtests/IO_GPU_ALLOC_TEST \
-      --gtest_filter='IoGpuAllocLifetimeTest.*' \
-      | tee -a "${gpu_ctest_log}"
+    run_filtered_gpu_gtest \
+      cpp/build-asan/gtests/IO_GPU_ALLOC_TEST \
+      'IoGpuAllocLifetimeTest.*' \
+      "${gpu_ctest_log}"
   assert_no_gpu_skips "${gpu_ctest_log}" "ASan"
 fi
 

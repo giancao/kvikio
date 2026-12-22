@@ -109,9 +109,10 @@ void apply_preferred_numa_binding(void* base, std::size_t bytes, std::span<int c
   }
 }
 
-/// Unconditionally validates @p device_id and temporarily ensures a CUDA context on that device is
-/// current on the calling thread, restoring the thread's prior context state (including nullptr)
-/// on scope exit via `ScopedCudaContextPush`.
+/// Temporarily ensures a CUDA context is current on the calling thread for staging validation,
+/// restoring the thread's prior context state (including nullptr) on scope exit via
+/// `ScopedCudaContextPush`. When @p device_id < 0 and a context is already current, reuses it
+/// without initializing GPU 0.
 class ScopedTemporaryCudaContext {
  public:
   explicit ScopedTemporaryCudaContext(kvikio::cudaAPI& cuda, int device_id = -1)
@@ -280,9 +281,8 @@ HostStagingPool HostStagingPool::from_external(HostStagingOptions const& options
     validate_external_staging_blocks(std::span<HostStagingOptions const* const>{&single_pool, 1});
   }
 
-  int const target_device = device_id >= 0 ? device_id : 0;
-  auto& cuda              = kvikio::cudaAPI::instance();
-  ScopedTemporaryCudaContext ctx_guard{cuda, target_device};
+  auto& cuda = kvikio::cudaAPI::instance();
+  ScopedTemporaryCudaContext ctx_guard{cuda, device_id};
   auto const check_portable_endpoint = [&cuda](void* ptr) {
     unsigned int flags = 0;
     auto const rc      = cuda.MemHostGetFlags(&flags, ptr);
@@ -374,10 +374,21 @@ HostStagingPool HostStagingPool::allocate(HostStagingOptions const& options,
   if (auto const rc = cuda.Init(0); rc != CUDA_SUCCESS) {
     throw CudaError(rc, "cuInit failed for host staging pool");
   }
-  int const target_device = device_id >= 0 ? device_id : 0;
   CUdevice dev{};
-  if (auto const rc = cuda.DeviceGet(&dev, target_device); rc != CUDA_SUCCESS) {
-    throw CudaError(rc, "cuDeviceGet failed for host staging pool");
+  if (device_id >= 0) {
+    if (auto const rc = cuda.DeviceGet(&dev, device_id); rc != CUDA_SUCCESS) {
+      throw CudaError(rc, "cuDeviceGet failed for host staging pool");
+    }
+  } else {
+    CUcontext current{nullptr};
+    if (auto const rc = cuda.CtxGetCurrent(&current); rc != CUDA_SUCCESS) {
+      throw CudaError(rc, "cuCtxGetCurrent failed for host staging pool");
+    }
+    if (current == nullptr || cuda.CtxGetDevice(&dev) != CUDA_SUCCESS) {
+      if (auto const rc = cuda.DeviceGet(&dev, 0); rc != CUDA_SUCCESS) {
+        throw CudaError(rc, "cuDeviceGet failed for host staging pool");
+      }
+    }
   }
 
   // Retain the primary context for the lifetime of this pool so the `cuMemHostRegister`

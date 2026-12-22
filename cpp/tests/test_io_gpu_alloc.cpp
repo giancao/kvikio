@@ -5,9 +5,7 @@
 
 // Hot-path heap-allocation regression tests for GPU staged reads (1/16/64 slices), pinned
 // dual-target reads (contiguous & scatter host_chunks + device_range), grouped & ungrouped
-// workers, short-read continuation, and lazy unstarted sender 0-CUDA guarantee.
-
-#include <liburing.h>
+// workers, and lazy unstarted sender 0-CUDA guarantee.
 
 #include <array>
 #include <atomic>
@@ -65,18 +63,7 @@ void* counted_alloc(std::size_t size, std::size_t alignment = 0)
 }
 #endif
 
-std::atomic<std::size_t> g_submit_calls{0};
-
 }  // namespace
-
-extern "C" {
-int __real_io_uring_submit(struct io_uring* ring);
-int __wrap_io_uring_submit(struct io_uring* ring)
-{
-  g_submit_calls.fetch_add(1, std::memory_order_relaxed);
-  return __real_io_uring_submit(ring);
-}
-}
 
 #if KVIKIO_ENABLE_ALLOC_HOOK
 void* operator new(std::size_t size) { return counted_alloc(size); }
@@ -173,6 +160,15 @@ class IoGpuAllocTest : public ::testing::Test {
     if constexpr (!KVIKIO_ENABLE_ALLOC_HOOK) {
       GTEST_SKIP() << "allocation counting requires an optimized non-sanitizer build";
     }
+  }
+};
+
+class IoGpuAllocLifetimeTest : public ::testing::Test {
+ protected:
+  void SetUp() override
+  {
+    KVIKIO_SKIP_WITHOUT_IO_URING();
+    if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
   }
 };
 
@@ -330,7 +326,7 @@ TEST_F(IoGpuAllocTest, pinned_dual_target_and_grouped_worker_perform_zero_heap_a
   EXPECT_TRUE(holds_pattern(host_buf.data(), 0, slice_size));
 }
 
-TEST_F(IoGpuAllocTest, unstarted_lazy_device_sender_performs_zero_cuda_calls)
+TEST_F(IoGpuAllocLifetimeTest, unstarted_lazy_device_sender_performs_zero_cuda_calls)
 {
   ScopedPrimaryContext primary{0};
 

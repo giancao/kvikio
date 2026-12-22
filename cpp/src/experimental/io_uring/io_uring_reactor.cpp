@@ -415,7 +415,7 @@ class IoUringReactor::Worker {
         IoUringRing::init_error_hint(error, "io_uring reactor: io_uring_enter failed"));
     }
 
-    // F13: host-only workers (`staging_blocks.empty()`) perform 0 CUDA calls and allocate 0 event
+    // Host-only workers (`staging_blocks.empty()`) perform 0 CUDA calls and allocate 0 event
     // buckets regardless of `device_id`. Only staged grouped workers bind eagerly at startup.
     if (!_staging_blocks.empty()) {
       if (reactor._config.device_id >= 0) {
@@ -772,14 +772,20 @@ class IoUringReactor::Worker {
   {
     suppress_slot_device(slot);
     release_copy_event(slot);
-    release_slot_context(slot, /*driver_dead=*/false);
+    CUresult detach_rc = CUDA_SUCCESS;
+    release_slot_context(slot, /*driver_dead=*/false, &detach_rc);
     release_staging_blocks(slot);
     if (slot.gpu.has_host_target) {
       emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
     }
     auto* const req_node = std::exchange(slot.node, nullptr);
     release_node_worker_credit(req_node);
-    slot.op.finish_error(make_invalid_arg_error(msg));
+    if (is_fatal_report_cuda_error(detach_rc)) {
+      slot.op.finish_error(make_cuda_error(detach_rc, "cuCtxSetCurrent"),
+                           /*fatal_cuda_error=*/true);
+    } else {
+      slot.op.finish_error(make_invalid_arg_error(msg));
+    }
     _cuda_ctx_cache.mark_user_callback_ran();
     release_slot(slot);
     _may_expand = true;
@@ -867,7 +873,8 @@ class IoUringReactor::Worker {
     auto const bind_res =
       _cuda_ctx_cache.bind_context(primary.ctx, device_id, /*verify_current=*/!named_stream);
     if (bind_res.rc != CUDA_SUCCESS) {
-      finish_device_copy_error(slot, bind_res.rc, "cuCtxSetCurrent", bind_res.driver_dead);
+      finish_device_copy_error(
+        slot, bind_res.rc, "cuCtxSetCurrent", is_fatal_cuda_error(bind_res.rc));
       return;
     }
 
@@ -1559,8 +1566,8 @@ class IoUringReactor::Worker {
             }
           }
           if (staging_bypass || any_low_stalled_this_pass) { bypass_low_ran = true; }
-          // F15: only positive progress updates preemption marks (zero-progress grant attempts
-          // preserve any prior non-grant mark).
+          // Only positive progress updates preemption marks (zero-progress grant attempts preserve
+          // any prior non-grant mark).
           if (result.kept) {
             if (grant_active) {
               _low_preempt_tracker.clear_mark(*node);
@@ -1666,7 +1673,6 @@ class IoUringReactor::Worker {
 
       if (_ring.cq_ready() != 0) {
         reap_completions();
-        poll_copy_completions();
         if (_may_expand || !_incomplete.empty() || (_inflight == 0 && _pending_copies.empty())) {
           return true;
         }
@@ -1734,7 +1740,6 @@ class IoUringReactor::Worker {
           error, std::generic_category(), "io_uring reactor: io_uring_submit_and_wait");
       }
       reap_completions();
-      poll_copy_completions();
       if (_pending_copies.empty() || _may_expand || !_incomplete.empty()) { return true; }
     }
   }
@@ -1848,7 +1853,7 @@ class IoUringReactor::Worker {
     }
 
     // Drain every already-launched GPU H2D copy before releasing staging blocks, destroying
-    // CUDA events, popping contexts, or unregistering fixed buffers (O1: progressive backoff on
+    // CUDA events, popping contexts, or unregistering fixed buffers (progressive backoff on
     // stalled copies so safety-first T1 isolation does not burn CPU).
     auto copy_backoff = copy_poll_interval;
     auto const max_copy_backoff =

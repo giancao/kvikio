@@ -671,4 +671,17 @@ TEST_F(IoContextGpuTest, multi_gpu_grouping_auto_routing_and_cross_device_checks
     ASSERT_EQ(bad.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
     EXPECT_EQ(extract_cuda_error(bad.error), CUDA_ERROR_INVALID_CONTEXT);
   }
+
+  // Non-portable pinned host buffer allocated under GPU 0 is not recognized as pinned on GPU 1.
+  {
+    ScopedPrimaryContext primary0{0};
+    ScopedPinnedBuffer non_portable_gpu0{blk, 0xEE, /*flags=*/0};
+    kx::ReadOptions ropts1;
+    ropts1.device_id = 1;
+    ropts1.stream    = stream1.stream;
+    auto const bad   = wait_for(
+      ctx.read(obj, kx::ReadSlice{{0, blk}, non_portable_gpu0.data(), {}, dev1.data()}, ropts1));
+    ASSERT_EQ(bad.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_THROW(std::rethrow_exception(bad.error), std::invalid_argument);
+  }
 }

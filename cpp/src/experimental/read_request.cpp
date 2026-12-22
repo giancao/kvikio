@@ -95,18 +95,18 @@ void mix_u64(std::uint64_t& hash, std::uint64_t value) noexcept
     throw CudaError(attr_rc, "cuPointerGetAttribute(DEVICE_ORDINAL) failed");
   }
 
-  // Fallback when pointer has no fixed device ordinal (e.g. managed memory): use the calling
-  // thread's active context device, then a named stream's context device, else device 0.
-  if (current_ctx == nullptr) {
-    if (!temp_ctx.has_value() && stream != nullptr && !is_default_cuda_stream(stream) &&
-        cuda.StreamGetCtx != nullptr) {
-      CUcontext stream_ctx{nullptr};
-      if (cuda.StreamGetCtx(stream, &stream_ctx) == CUDA_SUCCESS && stream_ctx != nullptr) {
-        temp_ctx.emplace(cuda, stream_ctx, "while resolving device_id");
-      }
+  // Fallback when pointer has no fixed device ordinal (e.g. managed memory): prefer an explicit
+  // named stream's context device so the resolved device matches `stream`, then the calling
+  // thread's active context device, else device 0.
+  if (!temp_ctx.has_value() && stream != nullptr && !is_default_cuda_stream(stream) &&
+      cuda.StreamGetCtx != nullptr) {
+    CUcontext stream_ctx{nullptr};
+    if (cuda.StreamGetCtx(stream, &stream_ctx) == CUDA_SUCCESS && stream_ctx != nullptr &&
+        stream_ctx != current_ctx) {
+      temp_ctx.emplace(cuda, stream_ctx, "while resolving device_id");
     }
-    if (!temp_ctx.has_value()) { return 0; }
   }
+  if (!temp_ctx.has_value() && current_ctx == nullptr) { return 0; }
   CUdevice active_device{0};
   if (auto const rc = cuda.CtxGetDevice(&active_device); rc != CUDA_SUCCESS) {
     throw CudaError(rc, "cuCtxGetDevice failed while resolving device_id");
@@ -283,7 +283,11 @@ BytesRequestDesc prepare_read_desc(Transport& transport,
       throw std::system_error(
         ENOTSUP,
         std::generic_category(),
-        "kvikio: device reads require a host staging pool (configure HostStagingOptions)");
+        device_id >= 0
+          ? "kvikio: target GPU has no staged read reactors configured for device reads "
+            "(configure HostStagingOptions and a matching ReactorGroup)"
+          : "kvikio: device reads require at least one staged read reactor "
+            "(configure HostStagingOptions)");
     }
   }
 
