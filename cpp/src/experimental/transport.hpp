@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <cuda.h>
 
@@ -19,6 +21,49 @@
 namespace kvikio::experimental::detail {
 
 class ObjectImpl;
+
+/// Thread-local flag set on every local and HTTP reactor worker thread so blocking control-plane
+/// calls (such as network `open()`, `list_objects*()`, or `resolve_footer_objects()`) can reject
+/// re-entry synchronously with `std::logic_error` across any `IoContext`.
+[[nodiscard]] bool& current_thread_in_reactor_worker() noexcept;
+
+/// RAII guard marking the active thread as a KvikIO reactor worker for its lifetime.
+struct ScopedReactorWorkerMarker {
+  bool previous{false};
+
+  ScopedReactorWorkerMarker() noexcept
+    : previous{std::exchange(current_thread_in_reactor_worker(), true)}
+  {
+  }
+
+  ~ScopedReactorWorkerMarker() noexcept { current_thread_in_reactor_worker() = previous; }
+
+  ScopedReactorWorkerMarker(ScopedReactorWorkerMarker const&)            = delete;
+  ScopedReactorWorkerMarker& operator=(ScopedReactorWorkerMarker const&) = delete;
+};
+
+/// Thread-local flag set while executing `IoContext::resolve_footer_objects()`'s `on_result`
+/// callback so any nested or cross-context `resolve_footer_objects()` call on the same thread is
+/// rejected synchronously with `std::logic_error` before acquiring any FIFO mutex or ticket.
+[[nodiscard]] bool& current_thread_in_footer_resolve_callback() noexcept;
+
+/// RAII guard marking the active thread as executing a `resolve_footer_objects()` callback.
+struct ScopedFooterResolveCallbackGuard {
+  bool previous{false};
+
+  ScopedFooterResolveCallbackGuard() noexcept
+    : previous{std::exchange(current_thread_in_footer_resolve_callback(), true)}
+  {
+  }
+
+  ~ScopedFooterResolveCallbackGuard() noexcept
+  {
+    current_thread_in_footer_resolve_callback() = previous;
+  }
+
+  ScopedFooterResolveCallbackGuard(ScopedFooterResolveCallbackGuard const&)            = delete;
+  ScopedFooterResolveCallbackGuard& operator=(ScopedFooterResolveCallbackGuard const&) = delete;
+};
 
 /// Notified once by each transport worker thread right before exit.
 class WorkerExitListener {
@@ -115,6 +160,23 @@ class Transport {
   [[nodiscard]] virtual std::size_t max_contiguous_read_op_bytes() const noexcept
   {
     return detail::max_contiguous_read_op_bytes;
+  }
+
+  /// Validate `ReadOptions::direct_io` for this transport. Local transports reject non-`AUTO`
+  /// overrides with `NotImplementedError`; HTTP transports ignore `AUTO`/`BUFFERED`/`PREFER` and
+  /// reject `REQUIRE` with `std::system_error(ENOTSUP)`. Unknown enum values throw
+  /// `std::invalid_argument`.
+  virtual void validate_read_direct_io(DirectIoPolicy policy) const
+  {
+    switch (policy) {
+      case DirectIoPolicy::AUTO: break;
+      case DirectIoPolicy::BUFFERED:
+      case DirectIoPolicy::PREFER:
+      case DirectIoPolicy::REQUIRE:
+        throw NotImplementedError(
+          "kvikio: per-request DirectIoPolicy overrides on read() are not implemented yet");
+      default: throw std::invalid_argument("kvikio: unknown DirectIoPolicy value");
+    }
   }
 
   [[nodiscard]] virtual std::shared_ptr<ObjectImpl const> open(std::string_view path,

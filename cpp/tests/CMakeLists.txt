@@ -243,7 +243,8 @@ function(kvikio_add_io_whitebox_test)
             $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
             $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
             KVIKIO_EXPERIMENTAL_IO_FOUND
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:KVIKIO_IO_URING_HTTP_FOUND>
   )
   target_compile_options(${_KVIKIO_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
   target_link_libraries(
@@ -256,7 +257,9 @@ function(kvikio_add_io_whitebox_test)
             GTest::gmock_main
             GTest::gtest
             GTest::gtest_main
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:PkgConfig::liburing>
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:PkgConfig::liburing>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::SSL>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::Crypto>
   )
 
   set(_gpu_args "")
@@ -293,7 +296,42 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)
 
-  if(KvikIO_IO_URING_SUPPORT)
+  # Compile a dedicated TU with ONLY KvikIO's public include directories (no CUDA, no stdexec, no
+  # OpenSSL, no liburing, no GTest) to enforce at build time that http_options.hpp is pure STL.
+  add_library(http_options_pure_stl_check OBJECT http/http_options_pure_stl_check.cpp)
+  target_include_directories(
+    http_options_pure_stl_check PRIVATE "${KvikIO_SOURCE_DIR}/include"
+                                        "${KvikIO_BINARY_DIR}/include"
+  )
+  target_compile_options(
+    http_options_pure_stl_check PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
+  )
+  set_target_properties(
+    http_options_pure_stl_check
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+  )
+
+  kvikio_add_test(
+    NAME HTTP_OPTIONS_STANDALONE_TEST NO_GPU SOURCES http/test_http_options_standalone.cpp
+    $<TARGET_OBJECTS:http_options_pure_stl_check>
+  )
+  set_tests_properties(HTTP_OPTIONS_STANDALONE_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+  add_dependencies(kvikio_experimental_tests HTTP_OPTIONS_STANDALONE_TEST)
+  add_dependencies(kvikio_experimental_asan_tests HTTP_OPTIONS_STANDALONE_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests HTTP_OPTIONS_STANDALONE_TEST)
+
+  kvikio_add_test(
+    NAME HTTP_HEADER_ORDER_TEST NO_GPU SOURCES http/test_http_header_order.cpp
+    http/http_header_order_reverse.cpp
+  )
+  set_tests_properties(HTTP_HEADER_ORDER_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+  add_dependencies(kvikio_experimental_tests HTTP_HEADER_ORDER_TEST)
+  add_dependencies(kvikio_experimental_asan_tests HTTP_HEADER_ORDER_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests HTTP_HEADER_ORDER_TEST)
+
+  if(_kvikio_build_io_uring_support)
     kvikio_add_io_whitebox_test(
       NAME IO_URING_COMPONENTS_TEST NO_GPU SOURCES test_io_uring_components.cpp
     )
@@ -361,6 +399,89 @@ if(_kvikio_build_experimental_io)
     add_dependencies(kvikio_experimental_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
     add_dependencies(kvikio_experimental_exp_only_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
+  endif()
+
+  if(_kvikio_build_io_uring_http_support)
+    kvikio_add_io_whitebox_test(
+      NAME
+      HTTP_CODEC_TEST
+      NO_GPU
+      SOURCES
+      http/http_test_support.cpp
+      http/test_http_conformance_vectors.cpp
+      http/test_http_content_range.cpp
+      http/test_http_iovec_sink.cpp
+      http/test_http_request_head.cpp
+      http/test_http_s3_responses.cpp
+      http/test_http_split_fuzz.cpp
+    )
+    set_tests_properties(HTTP_CODEC_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
+    add_dependencies(kvikio_experimental_tests HTTP_CODEC_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CODEC_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_PLACEMENT_TEST NO_GPU SOURCES http/test_http_placement.cpp
+    )
+    target_link_options(HTTP_PLACEMENT_TEST PRIVATE "LINKER:--wrap=io_uring_register_iowq_aff")
+    set_tests_properties(HTTP_PLACEMENT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+    add_dependencies(kvikio_experimental_tests HTTP_PLACEMENT_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_PLACEMENT_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_TLS_TEST NO_GPU SOURCES http/test_ktls.cpp http/test_tls_provider.cpp
+      http/test_tls_record_layer.cpp http/test_tls_session.cpp
+    )
+    set_tests_properties(HTTP_TLS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_TLS_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_TLS_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_AUTH_URI_TEST NO_GPU SOURCES http/test_http_auth_and_uri.cpp
+    )
+    set_tests_properties(HTTP_AUTH_URI_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+    add_dependencies(kvikio_experimental_tests HTTP_AUTH_URI_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_AUTH_URI_TEST)
+
+    kvikio_add_io_whitebox_test(NAME HTTP_DNS_TEST NO_GPU SOURCES http/test_http_dns.cpp)
+    set_tests_properties(HTTP_DNS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
+    add_dependencies(kvikio_experimental_tests HTTP_DNS_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_DNS_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_NET_TRANSPORT_TEST NO_GPU SOURCES http/test_http_net_transport.cpp
+    )
+    set_tests_properties(HTTP_NET_TRANSPORT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_NET_TRANSPORT_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_NET_TRANSPORT_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_HOST_READ_TEST NO_GPU SOURCES http/test_http_host_read.cpp
+    )
+    set_tests_properties(HTTP_HOST_READ_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_HOST_READ_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_HOST_READ_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_CONTROL_PLANE_TEST NO_GPU SOURCES http/test_http_control_plane.cpp
+    )
+    set_tests_properties(HTTP_CONTROL_PLANE_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_CONTROL_PLANE_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CONTROL_PLANE_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_CONTROL_OOM_TEST NO_GPU SOURCES http/test_http_control_oom.cpp
+    )
+    set_tests_properties(HTTP_CONTROL_OOM_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_CONTROL_OOM_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CONTROL_OOM_TEST)
+
+    kvikio_add_io_whitebox_test(NAME HTTP_GPU_READ_TEST SOURCES http/test_http_gpu_read.cpp)
+    target_link_options(
+      HTTP_GPU_READ_TEST PRIVATE "LINKER:--wrap=io_uring_submit_and_wait_timeout"
+    )
+    set_tests_properties(HTTP_GPU_READ_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_GPU_READ_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_GPU_READ_TEST)
   endif()
 endif()
 

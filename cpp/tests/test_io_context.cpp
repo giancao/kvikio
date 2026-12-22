@@ -312,17 +312,29 @@ TEST_F(IoContextTest, open_accepts_file_scheme_paths)
     expect_invalid("file://" + dir_prefix + name);
   }
 
-  // Remote URI schemes (including underscore-separated internal schemes) must fail with
-  // NotImplementedError instead of falling through to ENOENT.
-  for (auto const* uri : {"s3://bucket/key.parquet",
-                          "rdma_s3://bucket/key.parquet",
-                          "https://example.com/file.bin",
-                          "http://example.com/file.bin",
+  // HTTP/S3 URI schemes fail with ENOTSUP on a local-only IoContext (remote channel not
+  // configured), while unimplemented schemes still fail with NotImplementedError rather than
+  // falling through to ENOENT.
+  for (auto const* uri :
+       {"s3://bucket/key.parquet", "https://example.com/file.bin", "http://example.com/file.bin"}) {
+    EXPECT_TRUE(
+      kvikio::test::throws_system_error([&] { (void)context.open(uri); }, std::errc::not_supported))
+      << uri;
+  }
+  for (auto const* uri : {"rdma_s3://bucket/key.parquet",
                           "gs://bucket/object",
                           "az://container/blob",
                           "hdfs://namenode/path"}) {
     EXPECT_THROW((void)context.open(uri), kx::NotImplementedError) << uri;
   }
+
+  EXPECT_TRUE(context.supports("/tmp/example.bin"));
+  EXPECT_TRUE(context.supports("file:///tmp/example.bin"));
+  EXPECT_FALSE(context.supports("http://example.com/file.bin"));
+  EXPECT_FALSE(context.supports("https://example.com/file.bin"));
+  EXPECT_FALSE(context.supports("s3://bucket/key.parquet"));
+  EXPECT_FALSE(context.supports("gs://bucket/object"));
+  EXPECT_FALSE(context.supports("rdma_s3://bucket/key.parquet"));
 }
 
 TEST_F(IoContextTest, open_keeps_the_errno_of_a_missing_file_and_rejects_non_regular_files)
@@ -982,6 +994,30 @@ TEST_F(IoContextTest, unimplemented_operations_and_empty_object_fail_synchronous
   writable.write_mode = kx::WriteMode::CREATE_OR_TRUNCATE;
   EXPECT_THROW((void)context.open(new_path, writable), kx::NotImplementedError);
   EXPECT_FALSE(std::filesystem::exists(new_path));
+
+  // Local opens (bare path and file:// URI) reject any remote OpenOptions field synchronously with
+  // std::invalid_argument.
+  {
+    auto const file_uri = "file://" + kvikio::test::encode_file_uri_path(file.path());
+    for (std::string const& local_path : {file.path(), file_uri}) {
+      kx::OpenOptions bad_hint;
+      bad_hint.open_hint = kx::OpenHint::PARQUET_FOOTER_PROBE;
+      EXPECT_THROW((void)context.open(local_path, bad_hint), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_size;
+      bad_size.known_size = 4096;
+      EXPECT_THROW((void)context.open(local_path, bad_size), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_etag;
+      bad_etag.etag = "\"abc\"";
+      EXPECT_THROW((void)context.open(local_path, bad_etag), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_headers;
+      bad_headers.headers.push_back(kx::HttpHeader{"X-Tenant", "t1"});
+      EXPECT_THROW((void)context.open(local_path, bad_headers), std::invalid_argument)
+        << local_path;
+    }
+  }
 
   auto const object = context.open(file.path());
   kx::WriteSlice const ws{{0, 4096}, buf.data()};
@@ -2139,6 +2175,151 @@ TEST_F(IoContextTest, reactor_group_cpu_affinity_respects_inherited_mask_and_rej
     EXPECT_FALSE(probe.out_of_mask.load());
   }
 }
+
+#ifndef KVIKIO_IO_URING_HTTP_FOUND
+TEST_F(IoContextTest, http_options_throw_enotsup_when_built_without_http_support)
+{
+  // Remote-only context with http options throws ENOTSUP in both construction and staging planner.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local = false;
+    opts.http         = kx::HttpOptions{};
+    EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)kx::IoContext{opts}; },
+                                                  std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)kx::IoContext::planned_host_staging_bytes(opts); }, std::errc::not_supported));
+  }
+
+  // Dual-channel context (enable_local = true + http) also throws ENOTSUP.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local          = true;
+    opts.io_uring.num_reactors = 1;
+    opts.http                  = kx::HttpOptions{};
+    EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)kx::IoContext{opts}; },
+                                                  std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)kx::IoContext::planned_host_staging_bytes(opts); }, std::errc::not_supported));
+  }
+
+  // Local-only context reports false for remote URIs and throws ENOTSUP on open() and HTTP
+  // control-plane APIs, while warmup/getters stay no-op/zero.
+  {
+    kx::IoContext ctx;
+    EXPECT_FALSE(ctx.supports("http://127.0.0.1:8080/a.bin"));
+    EXPECT_FALSE(ctx.supports("https://127.0.0.1:8443/a.bin"));
+    EXPECT_FALSE(ctx.supports("s3://bucket/key"));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)ctx.open("https://127.0.0.1:8443/a.bin"); }, std::errc::not_supported));
+
+    ctx.warmup("s3://bucket");
+    EXPECT_EQ(ctx.list_max_matches(), 0U);
+    EXPECT_EQ(ctx.footer_stash_reserved_bytes(), 0U);
+    EXPECT_EQ(ctx.footer_stash_reserved_peak_bytes(), 0U);
+    auto const st = ctx.http_stats();
+    EXPECT_EQ(st.passes, 0U);
+    EXPECT_EQ(st.control_requests, 0U);
+
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] {
+        ctx.list_objects_paged(
+          "bucket", "", 100, [](kx::ListObjectsV2Page const&) { return true; });
+      },
+      std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)ctx.list_objects("bucket", ""); },
+                                                  std::errc::not_supported));
+    std::array<std::string, 1> const paths{"s3://bucket/a.parquet"};
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { ctx.resolve_footer_objects(paths, [](kx::FooterResolveResult) {}); },
+      std::errc::not_supported));
+
+    ASSERT_TRUE(kvikio::test::wait_for(ctx.close()).succeeded());
+    ctx.warmup("s3://bucket");
+    EXPECT_THROW(
+      ctx.list_objects_paged("bucket", "", 100, [](kx::ListObjectsV2Page const&) { return true; }),
+      std::logic_error);
+    EXPECT_THROW((void)ctx.list_objects("bucket", ""), std::logic_error);
+    EXPECT_THROW(ctx.resolve_footer_objects(paths, [](kx::FooterResolveResult) {}),
+                 std::logic_error);
+  }
+}
+#else
+TEST_F(IoContextTest, http_public_dso_smoke_zero_rtt_open_and_object_queries)
+{
+  // Exercises exported public HTTP symbols across the `libkvikio.so` DSO boundary.
+  kx::IoContextOptions opts;
+  opts.enable_local = false;
+  kx::HttpOptions http_opts;
+  http_opts.num_reactors     = 1;
+  http_opts.pin_to_irq_cpus  = false;
+  http_opts.list_max_matches = 12345U;
+  opts.http                  = http_opts;
+
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 0U);
+  kx::IoContext ctx{opts};
+  EXPECT_EQ(ctx.host_staging_bytes(), 0U);
+  EXPECT_EQ(ctx.list_max_matches(), 12345U);
+  EXPECT_EQ(ctx.footer_stash_reserved_bytes(), 0U);
+  EXPECT_EQ(ctx.footer_stash_reserved_peak_bytes(), 0U);
+  ctx.warmup("http://127.0.0.1:8080/not-s3");
+  (void)ctx.http_stats();
+
+  EXPECT_FALSE(ctx.supports("/tmp/local.bin"));
+  EXPECT_FALSE(ctx.supports("file:///tmp/local.bin"));
+  EXPECT_TRUE(ctx.supports("http://127.0.0.1:8080/bucket/key.parquet"));
+  EXPECT_TRUE(ctx.supports("https://127.0.0.1:8443/bucket/key.parquet"));
+  EXPECT_FALSE(ctx.supports("s3://bucket/key.parquet"));
+
+  kx::OpenOptions open_opts;
+  open_opts.known_size = 4096U;
+  open_opts.etag       = "\"dso-smoke-etag\"";
+  auto const obj       = ctx.open("https://127.0.0.1:8443/bucket/key.parquet", open_opts);
+  EXPECT_EQ(obj.size(), 4096U);
+  EXPECT_EQ(obj.etag(), "\"dso-smoke-etag\"");
+  EXPECT_EQ(obj.retained_bytes(), 0U);
+  EXPECT_FALSE(obj.host_read_is_local(0, 1));
+  EXPECT_FALSE(obj.identity().empty());
+
+  std::vector<std::string> const empty_paths;
+  EXPECT_THROW(ctx.resolve_footer_objects(empty_paths, [](kx::FooterResolveResult) {}),
+               std::invalid_argument);
+  EXPECT_THROW(
+    ctx.list_objects_paged("bucket", "", 100, [](kx::ListObjectsV2Page const&) { return true; }),
+    kx::CredentialError);
+  EXPECT_THROW((void)ctx.list_objects("bucket", ""), kx::CredentialError);
+
+  auto const closed = kvikio::test::wait_for(ctx.close());
+  ASSERT_TRUE(closed.succeeded()) << closed.what();
+
+  std::array<std::string, 1> const paths{"http://127.0.0.1:8080/a.parquet"};
+  EXPECT_THROW(ctx.resolve_footer_objects(paths, [](kx::FooterResolveResult) {}), std::logic_error);
+  EXPECT_THROW(
+    ctx.list_objects_paged("bucket", "", 100, [](kx::ListObjectsV2Page const&) { return true; }),
+    std::logic_error);
+  EXPECT_THROW((void)ctx.list_objects("bucket", ""), std::logic_error);
+
+  // Also verify local-only context control-plane defaults/ENOTSUP in HTTP-enabled builds.
+  {
+    kx::IoContext local_ctx;
+    local_ctx.warmup("s3://bucket");
+    EXPECT_EQ(local_ctx.list_max_matches(), 0U);
+    EXPECT_EQ(local_ctx.footer_stash_reserved_bytes(), 0U);
+    EXPECT_EQ(local_ctx.footer_stash_reserved_peak_bytes(), 0U);
+    EXPECT_EQ(local_ctx.http_stats().passes, 0U);
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { local_ctx.resolve_footer_objects(paths, [](kx::FooterResolveResult) {}); },
+      std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] {
+        local_ctx.list_objects_paged(
+          "bucket", "", 100, [](kx::ListObjectsV2Page const&) { return true; });
+      },
+      std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)local_ctx.list_objects("bucket", ""); }, std::errc::not_supported));
+  }
+}
+#endif
 
 TEST_F(IoContextTest, host_only_suite_does_not_load_libcuda)
 {
