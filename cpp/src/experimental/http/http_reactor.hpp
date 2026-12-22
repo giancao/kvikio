@@ -8,12 +8,14 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -93,6 +95,8 @@ struct HttpReactorConfig {
   std::size_t reactor_index{0};
   std::string thread_name{};
   WorkerExitListener* on_exit{nullptr};
+  std::span<void* const> staging_blocks{};
+  std::size_t staging_block_bytes{0};
 };
 
 /**
@@ -153,6 +157,7 @@ class HttpReactor final {
   struct IncomingNode {
     RequestNode* node{nullptr};
     bool heap_owned{false};
+    bool started{false};
   };
 
   struct WorkerState;
@@ -193,5 +198,23 @@ class HttpReactor final {
 
 /// Build `net::dns_options` from `HttpOptions`.
 [[nodiscard]] net::dns_options make_dns_options(HttpOptions const& opts) noexcept;
+
+/// White-box test observer invoked inside `epoll_wait_precise` when the `epoll_pwait2` syscall
+/// path executes (passing the exact `timespec` sent to the kernel, syscall rc, and errno).
+using EpollPwait2Observer = void (*)(timespec const* timeout, int rc, int err) noexcept;
+
+/// Install or clear a process-wide white-box observer for `epoll_pwait2` waits.
+void set_epoll_pwait2_observer_for_testing(EpollPwait2Observer observer) noexcept;
+
+/// White-box test observer invoked on every `HttpWaitMode::URING` reactor wait right before
+/// `uring_transport::wait()` (`timeout_ns < 0` means infinite).
+using UringWaitObserver = void (*)(std::int64_t timeout_ns) noexcept;
+
+/// Install or clear a process-wide white-box observer for `URING` reactor waits.
+void set_uring_wait_observer_for_testing(UringWaitObserver observer) noexcept;
+
+/// White-box test toggle: bypasses the pure-device `hard_max` staging clamp so tests can exercise
+/// deterministic `ENOMEM` exhaustion when zero blocks are held in flight.
+void set_disable_staging_hard_cap_for_testing(bool disable) noexcept;
 
 }  // namespace kvikio::experimental::detail::http

@@ -453,13 +453,23 @@ HttpTransport::HttpTransport(HttpOptions options,
     _placement{std::move(placement)},
     _close_stop{std::move(close_stop)}
 {
+  auto const num_reactors = _placement.plan.num_reactors;
+  assert(num_reactors > 0);
+
+  // Create per-context pinned host staging pool (empty = 0 CUDA calls) before starting DNS/TLS or
+  // reactor threads so any staging failure rolls back cleanly. Intervals were already validated
+  // across local + remote pools by `validate_external_staging_blocks()`.
+  _staging = HostStagingPool::create(_options.host_staging,
+                                     num_reactors,
+                                     /*device_id=*/-1,
+                                     _placement.plan.pin_cpus,
+                                     /*validate_intervals=*/false);
+
   // Eagerly construct context-wide OpenSSL TLS provider and DNS resolver thread so any trust-store,
   // TLS config, or thread-start failure propagates immediately and rolls back cleanly.
   _services = std::make_unique<net::shared_services>(http::make_tls_config(_options.tls),
                                                      http::make_dns_options(_options));
 
-  auto const num_reactors = _placement.plan.num_reactors;
-  assert(num_reactors > 0);
   _reactors.reserve(num_reactors);
   for (std::size_t i = 0; i < num_reactors; ++i) {
     http::HttpReactorConfig rcfg{};
@@ -469,6 +479,10 @@ HttpTransport::HttpTransport(HttpOptions options,
     rcfg.reactor_index = i;
     rcfg.thread_name   = "kvikio-http-" + std::to_string(i);
     rcfg.on_exit       = on_exit;
+    if (!_staging.empty()) {
+      rcfg.staging_blocks      = _staging.blocks_for_reactor(i);
+      rcfg.staging_block_bytes = _staging.block_bytes();
+    }
     _reactors.push_back(std::make_unique<http::HttpReactor>(std::move(rcfg)));
   }
 
@@ -814,7 +828,7 @@ void HttpTransport::submit(RequestCore& owner,
                            bool has_device_target)
 {
   assert(non_empty_slices != 0 && total_bytes != 0);
-  if (has_device_target) {
+  if (has_device_target && _staging.empty()) {
     throw std::system_error(
       ENOTSUP,
       std::generic_category(),
