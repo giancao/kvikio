@@ -1,0 +1,2052 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <kvikio/experimental/http_options.hpp>
+#include <kvikio/logger.hpp>
+
+#include "experimental/http/errc.hpp"
+#include "experimental/http/header_validation.hpp"
+#include "experimental/http/http_object.hpp"
+#include "experimental/http/http_reactor.hpp"
+#include "experimental/http/net/shared_services.hpp"
+#include "experimental/http/net/uring_transport.hpp"
+#include "experimental/http/placement/reactor_placement.hpp"
+#include "experimental/http/uri_parser.hpp"
+#include "experimental/transport.hpp"
+
+namespace kvikio::experimental::detail::http {
+
+namespace {
+
+using clock_type = std::chrono::steady_clock;
+
+/// Maximum consecutive HIGH-priority data expansions before yielding one slot to waiting LOW data.
+constexpr std::size_t high_priority_burst_limit = 8;
+
+/// RAII POSIX file descriptor wrapper.
+class OwnedFd {
+ public:
+  OwnedFd() noexcept = default;
+  explicit OwnedFd(int fd) noexcept : _fd{fd} {}
+  ~OwnedFd() noexcept { reset(); }
+
+  OwnedFd(OwnedFd const&)            = delete;
+  OwnedFd& operator=(OwnedFd const&) = delete;
+
+  OwnedFd(OwnedFd&& other) noexcept : _fd{std::exchange(other._fd, -1)} {}
+  OwnedFd& operator=(OwnedFd&& other) noexcept
+  {
+    if (this != &other) {
+      reset();
+      _fd = std::exchange(other._fd, -1);
+    }
+    return *this;
+  }
+
+  void reset(int fd = -1) noexcept
+  {
+    if (_fd >= 0) { ::close(_fd); }
+    _fd = fd;
+  }
+
+  [[nodiscard]] int get() const noexcept { return _fd; }
+  [[nodiscard]] explicit operator bool() const noexcept { return _fd >= 0; }
+
+ private:
+  int _fd{-1};
+};
+
+void drain_event_or_timer_fd(int fd) noexcept
+{
+  std::uint64_t val = 0;
+  while (::read(fd, &val, sizeof(val)) > 0) {}
+}
+
+[[nodiscard]] int epoll_wait_precise(int epfd,
+                                     std::span<epoll_event> events,
+                                     timespec const* timeout) noexcept
+{
+#ifdef SYS_epoll_pwait2
+  static std::atomic<bool> unsupported{false};
+  if (!unsupported.load(std::memory_order_relaxed)) {
+    auto const n = ::syscall(SYS_epoll_pwait2,
+                             epfd,
+                             events.data(),
+                             static_cast<int>(events.size()),
+                             timeout,
+                             nullptr,
+                             std::size_t{0});
+    if (n >= 0 || errno != ENOSYS) { return static_cast<int>(n); }
+    unsupported.store(true, std::memory_order_relaxed);
+  }
+#endif
+  int ms = -1;
+  if (timeout != nullptr) {
+    auto const total_ns =
+      static_cast<std::int64_t>(timeout->tv_sec) * 1'000'000'000LL + timeout->tv_nsec;
+    ms = static_cast<int>(std::min<std::int64_t>((total_ns + 999'999LL) / 1'000'000LL,
+                                                 std::numeric_limits<int>::max()));
+  }
+  return ::epoll_pwait(epfd, events.data(), static_cast<int>(events.size()), ms, nullptr);
+}
+
+[[nodiscard]] std::chrono::seconds presign_ttl(HttpOptions const& cfg) noexcept
+{
+  if (cfg.request_timeout_s <= 0) { return std::chrono::seconds{300}; }
+  long const clamped =
+    std::min<long>(cfg.request_timeout_s, std::numeric_limits<long>::max() - 60L);
+  return std::chrono::seconds{clamped + 60L};
+}
+
+[[nodiscard]] std::chrono::milliseconds control_timeout(HttpOptions const& cfg) noexcept
+{
+  if (cfg.request_timeout_s <= 0) { return std::chrono::milliseconds{0}; }
+  auto const clamped_s =
+    std::min<long>(cfg.request_timeout_s, std::numeric_limits<std::int64_t>::max() / 1000LL);
+  return std::chrono::milliseconds{static_cast<std::int64_t>(clamped_s) * 1000LL};
+}
+
+[[nodiscard]] std::chrono::milliseconds compute_backoff(std::size_t attempt,
+                                                        response_meta const& meta,
+                                                        HttpOptions const& cfg) noexcept
+{
+  constexpr std::int64_t k_max_backoff_ms = 30'000;
+  if (cfg.honor_retry_after && meta.retry_after_present) {
+    return std::chrono::milliseconds{
+      std::min<std::int64_t>(static_cast<std::int64_t>(meta.retry_after_ms), k_max_backoff_ms)};
+  }
+  std::size_t const shift = std::min<std::size_t>(attempt, 16U);
+  auto const mult         = std::int64_t{1} << shift;
+  auto const base_count   = std::max<std::int64_t>(0, cfg.retry_backoff_base.count());
+  std::int64_t const base_ms =
+    (base_count >= k_max_backoff_ms || base_count > k_max_backoff_ms / mult) ? k_max_backoff_ms
+                                                                             : (base_count * mult);
+
+  std::int64_t jitter_ms = 0;
+  auto const jitter_max =
+    std::min<std::int64_t>(std::max<std::int64_t>(0, cfg.retry_jitter.count()), k_max_backoff_ms);
+  if (jitter_max > 0) {
+    thread_local std::mt19937 rng = []() noexcept {
+      try {
+        std::random_device rd;
+        return std::mt19937{rd()};
+      } catch (...) {
+        auto const now_ticks =
+          static_cast<std::uint64_t>(clock_type::now().time_since_epoch().count());
+        auto const addr_bits =
+          static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&now_ticks));
+        return std::mt19937{static_cast<std::mt19937::result_type>(now_ticks ^ addr_bits)};
+      }
+    }();
+    std::uniform_int_distribution<std::int64_t> dist(0, jitter_max);
+    jitter_ms = dist(rng);
+  }
+  return std::chrono::milliseconds{std::min<std::int64_t>(base_ms + jitter_ms, k_max_backoff_ms)};
+}
+
+[[nodiscard]] std::size_t dynamic_segment_target(std::size_t backlog,
+                                                 std::size_t free_connections,
+                                                 HttpOptions const& cfg) noexcept
+{
+  free_connections                = std::max<std::size_t>(free_connections, 1U);
+  auto const bytes_per_connection = backlog / free_connections;
+  return std::clamp(bytes_per_connection, cfg.min_segment_bytes, cfg.max_segment_bytes);
+}
+
+[[nodiscard]] std::string describe_content_range(response_meta const& meta)
+{
+  if (!meta.range.has_value()) { return "<missing or malformed>"; }
+  auto const& r = *meta.range;
+  if (r.unsatisfied) { return "bytes */" + std::to_string(r.complete); }
+  return "bytes " + std::to_string(r.first) + "-" + std::to_string(r.last) + "/" +
+         (r.complete == unknown_length ? std::string{"*"} : std::to_string(r.complete));
+}
+
+[[nodiscard]] std::exception_ptr make_canceled_exception(char const* what) noexcept
+{
+  try {
+    return std::make_exception_ptr(std::system_error(canceled_error(), what));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
+void complete_control_job(std::shared_ptr<HttpControlJob> const& job) noexcept
+{
+  if (job == nullptr) { return; }
+  {
+    std::lock_guard lock{job->mutex};
+    job->done = true;
+  }
+  job->cv.notify_all();
+  if (job->on_done) {
+    try {
+      job->on_done(job);
+    } catch (...) {
+    }
+  }
+}
+
+void append_headers_to_exchange(std::span<HttpHeader const> headers,
+                                std::vector<std::pair<std::string, std::string>>& out)
+{
+  out.clear();
+  out.reserve(headers.size());
+  for (auto const& h : headers) {
+    out.emplace_back(h.name, h.value);
+  }
+}
+
+[[nodiscard]] std::vector<ByteRange> plan_contiguous_segments(ByteRange range,
+                                                              std::size_t target,
+                                                              std::size_t max_segment_bytes)
+{
+  std::vector<ByteRange> segments;
+  if (range.size == 0) { return segments; }
+  auto const preferred = std::max<std::size_t>(1U, range.size / std::max<std::size_t>(target, 1U));
+  auto const min_count = 1U + (range.size - 1U) / max_segment_bytes;
+  auto const count     = std::max(preferred, min_count);
+  auto const base      = range.size / count;
+  auto const rem       = range.size % count;
+  segments.reserve(count);
+  auto off = range.offset;
+  for (std::size_t i = 0; i < count; ++i) {
+    auto const len = base + (i < rem ? 1U : 0U);
+    segments.push_back(ByteRange{off, len});
+    off += len;
+  }
+  return segments;
+}
+
+[[nodiscard]] std::vector<ByteRange> plan_scatter_segments(std::span<HostChunk const> chunks,
+                                                           std::size_t target,
+                                                           std::size_t max_segment_bytes)
+{
+  std::vector<ByteRange> segments;
+  ByteRange current{};
+  auto flush_current = [&]() {
+    if (current.size != 0) {
+      segments.push_back(current);
+      current = ByteRange{};
+    }
+  };
+  for (auto const& chunk : chunks) {
+    if (chunk.range.size == 0) { continue; }
+    if (chunk.range.size > max_segment_bytes) {
+      flush_current();
+      auto sub = plan_contiguous_segments(chunk.range, target, max_segment_bytes);
+      segments.insert(segments.end(), sub.begin(), sub.end());
+      continue;
+    }
+    if (current.size == 0) {
+      current = chunk.range;
+    } else if (current.end() == chunk.range.offset && current.size < target &&
+               current.size + chunk.range.size <= max_segment_bytes) {
+      current.size += chunk.range.size;
+    } else {
+      flush_current();
+      current = chunk.range;
+    }
+  }
+  flush_current();
+  return segments;
+}
+
+template <class T>
+void reserve_one_more(std::vector<T>& vec)
+{
+  if (vec.size() == vec.capacity()) { vec.reserve(std::max<std::size_t>(8U, vec.capacity() * 2U)); }
+}
+
+/// Worker-confined per-slice cross-segment `on_chunk_ready` byte tracker.
+/// Allocated only when `observer != nullptr` and at least one host target spans multiple GETs.
+struct HttpSliceProgress {
+  std::size_t contiguous_remaining{0};
+  std::vector<std::size_t> chunk_remaining{};
+};
+
+/// One physical HTTP GET scheduled on an `HttpReactor`.
+struct HttpDataOp {
+  RequestCore* owner{nullptr};
+  RemoteObjectImpl const* object{nullptr};
+  SliceObserver* observer{nullptr};
+  std::size_t slice_index{0};
+  ByteRange io_rng{};
+  std::size_t first_chunk{0};
+  std::size_t last_chunk{0};
+  std::vector<iovec> iovecs{};
+  std::shared_ptr<HttpSliceProgress> progress{};
+  std::size_t logical_bytes{0};
+  std::size_t total_attempts{0};
+  std::size_t auth_attempts{0};
+  bool stale_retried{false};
+  bool fresh{false};
+
+  void publish_ready_chunks() const noexcept
+  {
+    if (observer == nullptr) { return; }
+    auto const& slice = owner->request_slices()[slice_index];
+    if (slice.host_chunks.empty()) {
+      if (progress != nullptr) {
+        assert(io_rng.size <= progress->contiguous_remaining);
+        progress->contiguous_remaining -= io_rng.size;
+        if (progress->contiguous_remaining != 0) { return; }
+      }
+      ReadyChunk const ready{
+        slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer};
+      observer->on_ready_batch(std::span<ReadyChunk const>{&ready, 1});
+      return;
+    }
+
+    constexpr std::size_t max_batch = 32;
+    std::array<ReadyChunk, max_batch> batch{};
+    std::size_t count = 0;
+    for (std::size_t c = first_chunk; c < last_chunk; ++c) {
+      auto const& chunk  = slice.host_chunks[c];
+      auto const ov_lo   = std::max(io_rng.offset, chunk.range.offset);
+      auto const ov_hi   = std::min(io_rng.end(), chunk.range.end());
+      auto const ov_size = ov_hi > ov_lo ? (ov_hi - ov_lo) : 0U;
+      if (ov_size == 0) { continue; }
+      bool chunk_done = true;
+      if (progress != nullptr) {
+        assert(c < progress->chunk_remaining.size());
+        assert(ov_size <= progress->chunk_remaining[c]);
+        progress->chunk_remaining[c] -= ov_size;
+        chunk_done = (progress->chunk_remaining[c] == 0);
+      }
+      if (chunk_done) {
+        batch[count++] =
+          ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data};
+        if (count == max_batch) {
+          observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
+          count = 0;
+        }
+      }
+    }
+    if (count != 0) { observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count}); }
+  }
+};
+
+struct WorkItem {
+  std::unique_ptr<HttpDataOp> data{};
+  std::shared_ptr<HttpControlJob> ctl{};
+
+  [[nodiscard]] explicit operator bool() const noexcept
+  {
+    return data != nullptr || ctl != nullptr;
+  }
+};
+
+struct RetryEntry {
+  clock_type::time_point due{};
+  WorkItem work{};
+};
+
+[[nodiscard]] bool retry_later(RetryEntry const& lhs, RetryEntry const& rhs) noexcept
+{
+  return lhs.due > rhs.due;
+}
+
+}  // namespace
+
+// -------------------------------------------------------------------------------------------------
+// Public config helpers
+
+tls::config make_tls_config(HttpTlsOptions const& opts)
+{
+  tls::config cfg{};
+  cfg.min_version = opts.min_version == TlsVersionBound::TLS_1_3 ? tls::version_bound::tls1_3
+                                                                 : tls::version_bound::tls1_2;
+  if (opts.max_version.has_value()) {
+    cfg.max_version = *opts.max_version == TlsVersionBound::TLS_1_3 ? tls::version_bound::tls1_3
+                                                                    : tls::version_bound::tls1_2;
+  }
+  switch (opts.ktls) {
+    case KtlsMode::PREFER: cfg.ktls = tls::ktls_mode::prefer; break;
+    case KtlsMode::REQUIRE: cfg.ktls = tls::ktls_mode::require; break;
+    case KtlsMode::DISABLE: cfg.ktls = tls::ktls_mode::disable; break;
+  }
+  cfg.fallback_rx = opts.fallback_rx == HttpTlsUserSpaceRx::LIBRARY
+                      ? tls::user_space_rx::library
+                      : tls::user_space_rx::record_layer;
+  switch (opts.recv_placement) {
+    case HttpRecvPlacement::AUTOMATIC: cfg.placement = tls::recv_placement::automatic; break;
+    case HttpRecvPlacement::IOWQ: cfg.placement = tls::recv_placement::iowq; break;
+    case HttpRecvPlacement::INLINE: cfg.placement = tls::recv_placement::inline_; break;
+  }
+  cfg.expect_no_pad              = opts.expect_no_pad;
+  cfg.verify                     = opts.verify;
+  cfg.ca_file                    = opts.ca_file;
+  cfg.ca_dir                     = opts.ca_dir;
+  cfg.ca_blob                    = opts.ca_blob;
+  cfg.ciphersuites               = opts.ciphersuites;
+  cfg.cipher_list                = opts.cipher_list;
+  cfg.groups                     = opts.groups;
+  cfg.sni_override               = opts.sni_override;
+  cfg.alpn_http11                = opts.alpn_http11;
+  cfg.session_cache              = opts.session_cache;
+  cfg.session_cache_per_endpoint = opts.session_cache_per_endpoint;
+  cfg.max_connection_bytes       = opts.max_connection_bytes;
+  cfg.allow_tls13_without_rekey  = opts.allow_tls13_without_rekey;
+  cfg.client_cert_file           = opts.client_cert_file;
+  cfg.client_key_file            = opts.client_key_file;
+  cfg.keylog_env                 = opts.keylog_env;
+  return cfg;
+}
+
+net::dns_options make_dns_options(HttpOptions const& opts) noexcept
+{
+  net::dns_options d{};
+  d.ttl           = opts.dns_ttl;
+  d.accumulate    = opts.dns_accumulate;
+  d.max_addresses = opts.dns_max_addresses;
+  return d;
+}
+
+// -------------------------------------------------------------------------------------------------
+// HttpReactor::WorkerState
+
+struct HttpReactor::WorkerState {
+  struct SlotState {
+    std::unique_ptr<HttpDataOp> data{};
+    std::shared_ptr<HttpControlJob> ctl{};
+
+    [[nodiscard]] bool free() const noexcept { return data == nullptr && ctl == nullptr; }
+  };
+
+  HttpReactor& reactor;
+  HttpOptions const& cfg;
+  bool uring_wait{false};
+  std::unique_ptr<net::uring_transport> transport{};
+  OwnedFd epoll_fd{};
+  OwnedFd retry_timer_fd{};
+  std::vector<SlotState> slots{};
+  std::vector<RetryEntry> retry_heap{};
+  std::deque<WorkItem> ready{};
+  std::deque<std::unique_ptr<HttpDataOp>> pending{};
+  IncomingNode active_high{};
+  IncomingNode active_low{};
+  std::size_t inflight{0};
+  std::size_t control_streak{0};
+  std::size_t high_streak{0};
+  HttpTransportStats stats{};
+
+  WorkerState(HttpReactor& r, std::vector<int> iowq_cpus)
+    : reactor{r}, cfg{*r._config.options}, uring_wait{cfg.wait_mode == HttpWaitMode::URING}
+  {
+    net::transport_options topts{};
+    topts.max_connections         = cfg.max_connections;
+    topts.queue_depth             = cfg.queue_depth;
+    topts.receive_buffer_bytes    = cfg.receive_buffer_bytes;
+    topts.max_recv_iovecs         = cfg.max_recv_iovecs;
+    topts.recv_waitall            = cfg.recv_waitall;
+    topts.sqpoll                  = cfg.sqpoll;
+    topts.single_issuer           = cfg.single_issuer;
+    topts.defer_taskrun           = cfg.defer_taskrun;
+    topts.register_ring_fd        = cfg.register_ring_fd;
+    topts.iowq_max_unbound        = cfg.iowq_max_unbound;
+    topts.iowq_max_bound          = cfg.iowq_max_bound;
+    topts.iowq_cpus               = std::move(iowq_cpus);
+    topts.defer_flush             = uring_wait;
+    topts.watch_fd                = uring_wait ? reactor._wakeup_fd : -1;
+    topts.keepalive_idle_s        = cfg.keepalive_idle_s;
+    topts.keepalive_interval_s    = cfg.keepalive_interval_s;
+    topts.keepalive_count         = cfg.keepalive_count;
+    topts.so_rcvbuf               = cfg.so_rcvbuf;
+    topts.so_sndbuf               = cfg.so_sndbuf;
+    topts.busy_poll_us            = cfg.busy_poll_us;
+    topts.tcp_user_timeout_ms     = cfg.tcp_user_timeout_ms;
+    topts.close_with_rst          = cfg.close_with_rst;
+    topts.min_mtu                 = cfg.min_mtu;
+    topts.mtu_reject_max_attempts = cfg.mtu_reject_max_attempts;
+    topts.connect_timeout         = cfg.connect_timeout;
+    topts.conn_max_age = std::chrono::duration_cast<std::chrono::milliseconds>(cfg.conn_max_age);
+    auto const tls_cfg = make_tls_config(cfg.tls);
+    topts.max_connection_bytes = tls_cfg.max_connection_bytes;
+    topts.ktls_recv_async =
+      net::ktls_recv_async(tls_cfg.placement, reactor._config.services->on_ec2());
+    topts.user_space.waitall         = cfg.recv_waitall;
+    topts.user_space.rx_record_layer = (tls_cfg.fallback_rx == tls::user_space_rx::record_layer);
+
+    net::transport_services tsvcs{};
+    tsvcs.dns = &reactor._config.services->dns();
+    tsvcs.tls = reactor._config.services->tls();
+
+    transport = std::make_unique<net::uring_transport>(std::move(topts), std::move(tsvcs));
+    slots.resize(cfg.max_connections);
+    retry_heap.reserve(cfg.max_connections);
+
+    if (!uring_wait) {
+      epoll_fd.reset(::epoll_create1(EPOLL_CLOEXEC));
+      retry_timer_fd.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+      if (!epoll_fd || !retry_timer_fd) {
+        throw std::system_error(
+          errno, std::generic_category(), "kvikio: epoll/timerfd setup failed");
+      }
+      epoll_add(reactor._wakeup_fd);
+      epoll_add(retry_timer_fd.get());
+      epoll_add(transport->completion_fd());
+    }
+  }
+
+  void epoll_add(int fd)
+  {
+    epoll_event ev{};
+    ev.events  = EPOLLIN;
+    ev.data.fd = fd;
+    if (::epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, fd, &ev) != 0) {
+      throw std::system_error(errno, std::generic_category(), "kvikio: epoll_ctl failed");
+    }
+  }
+
+  [[nodiscard]] int pick_slot() const noexcept
+  {
+    int empty = -1;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i].free() || transport->busy(i)) { continue; }
+      if (transport->established(i)) { return static_cast<int>(i); }
+      if (empty < 0) { empty = static_cast<int>(i); }
+    }
+    return empty;
+  }
+
+  [[nodiscard]] int pick_empty_slot() const noexcept
+  {
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].free() && !transport->busy(i) && !transport->established(i)) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  [[nodiscard]] std::size_t free_slots() const noexcept
+  {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].free() && !transport->busy(i)) { ++n; }
+    }
+    return n;
+  }
+
+  [[nodiscard]] std::size_t active_control_slots() const noexcept
+  {
+    std::size_t n = 0;
+    for (auto const& s : slots) {
+      if (s.ctl != nullptr) { ++n; }
+    }
+    return n;
+  }
+
+  void release_slot(std::size_t idx) noexcept
+  {
+    slots[idx].data.reset();
+    slots[idx].ctl.reset();
+  }
+
+  void destroy_incoming(IncomingNode& in) noexcept
+  {
+    if (in.heap_owned && in.node != nullptr) { delete in.node; }
+    in = IncomingNode{};
+  }
+
+  void cancel_incoming_node(IncomingNode& in, ErrorType const& error) noexcept
+  {
+    if (in.node == nullptr) { return; }
+    auto* const owner = in.node->owner;
+    auto const rem    = in.node->remaining_bytes();
+    reactor._queued_bytes.fetch_sub(rem, std::memory_order_relaxed);
+    destroy_incoming(in);
+    owner->report_error(error);
+  }
+
+  void fail_data(std::unique_ptr<HttpDataOp>& op, ErrorType const& error) noexcept
+  {
+    if (op == nullptr) { return; }
+    ++stats.failures;
+    auto* const owner = op->owner;
+    op.reset();
+    owner->report_error(error);
+  }
+
+  void fail_work(WorkItem& w,
+                 ErrorType const& data_error,
+                 std::exception_ptr const& control_error) noexcept
+  {
+    if (w.data != nullptr) { fail_data(w.data, data_error); }
+    if (w.ctl != nullptr) {
+      ++stats.failures;
+      w.ctl->error = control_error;
+      complete_control_job(w.ctl);
+      w.ctl.reset();
+    }
+  }
+
+  void push_ready(WorkItem w, bool front) noexcept
+  {
+    try {
+      if (front) {
+        ready.push_front(std::move(w));
+      } else {
+        ready.push_back(std::move(w));
+      }
+    } catch (...) {
+      auto const err = std::current_exception();
+      fail_work(w, err, err);
+    }
+  }
+
+  void arm_retry_timer() noexcept
+  {
+    if (uring_wait) { return; }
+    itimerspec timer{};
+    if (!retry_heap.empty()) {
+      auto const now = clock_type::now();
+      auto nanos =
+        retry_heap.front().due > now
+          ? std::chrono::duration_cast<std::chrono::nanoseconds>(retry_heap.front().due - now)
+              .count()
+          : std::int64_t{1};
+      nanos                  = std::max<std::int64_t>(nanos, 1);
+      timer.it_value.tv_sec  = nanos / 1'000'000'000LL;
+      timer.it_value.tv_nsec = nanos % 1'000'000'000LL;
+    }
+    ::timerfd_settime(retry_timer_fd.get(), 0, &timer, nullptr);
+  }
+
+  void schedule_retry(WorkItem& w, clock_type::duration delay)
+  {
+    reserve_one_more(retry_heap);
+    ++stats.retries;
+    retry_heap.push_back(RetryEntry{clock_type::now() + delay, std::move(w)});
+    std::push_heap(retry_heap.begin(), retry_heap.end(), retry_later);
+    arm_retry_timer();
+  }
+
+  void collect_due_retries() noexcept
+  {
+    auto const now = clock_type::now();
+    bool popped    = false;
+    while (!retry_heap.empty() && retry_heap.front().due <= now) {
+      std::pop_heap(retry_heap.begin(), retry_heap.end(), retry_later);
+      auto w = std::move(retry_heap.back().work);
+      retry_heap.pop_back();
+      push_ready(std::move(w), /*front=*/false);
+      popped = true;
+    }
+    if (popped) { arm_retry_timer(); }
+  }
+
+  [[nodiscard]] bool has_incoming_data_locked() const noexcept
+  {
+    return !reactor._high_incoming.empty() || !reactor._low_incoming.empty();
+  }
+
+  [[nodiscard]] bool take_control(std::shared_ptr<HttpControlJob>& out) noexcept
+  {
+    std::lock_guard lock{reactor._intake_mutex};
+    if (reactor._control_incoming.empty()) { return false; }
+    out = std::move(reactor._control_incoming.front());
+    reactor._control_incoming.pop_front();
+    return true;
+  }
+
+  [[nodiscard]] bool take_high_incoming(IncomingNode& out) noexcept
+  {
+    std::lock_guard lock{reactor._intake_mutex};
+    if (reactor._high_incoming.empty()) { return false; }
+    out = reactor._high_incoming.front();
+    reactor._high_incoming.pop_front();
+    return true;
+  }
+
+  [[nodiscard]] bool take_low_incoming(IncomingNode& out) noexcept
+  {
+    std::lock_guard lock{reactor._intake_mutex};
+    if (reactor._low_incoming.empty()) { return false; }
+    out = reactor._low_incoming.front();
+    reactor._low_incoming.pop_front();
+    return true;
+  }
+
+  [[nodiscard]] bool has_any_waiting_data() noexcept
+  {
+    if (!pending.empty() || active_high.node != nullptr || active_low.node != nullptr) {
+      return true;
+    }
+    std::lock_guard lock{reactor._intake_mutex};
+    return has_incoming_data_locked();
+  }
+
+  /// Expand one slice from @p active into `pending` (or serve immediately from footer stash).
+  void expand_node(IncomingNode& active, std::size_t free_connections) noexcept
+  {
+    if (active.node == nullptr) { return; }
+    auto* const node  = active.node;
+    auto* const owner = node->owner;
+    if (node->empty()) {
+      destroy_incoming(active);
+      owner->on_complete();
+      return;
+    }
+    if (!owner->should_continue()) {
+      cancel_incoming_node(active, canceled_error());
+      return;
+    }
+
+    auto const slice_index = node->slice_index;
+    auto const& slice      = node->slices()[slice_index];
+    auto const slice_size  = slice.range.size;
+    auto const* const obj  = dynamic_cast<RemoteObjectImpl const*>(node->object());
+    auto* const observer   = node->observer();
+
+    if (obj == nullptr) {
+      cancel_incoming_node(active, std::make_error_code(std::errc::invalid_argument));
+      return;
+    }
+
+    // Zero-network footer stash serving on the HTTP reactor worker thread.
+    if (slice.device_buffer == nullptr &&
+        obj->host_read_is_local(slice.range.offset, slice.range.size)) {
+      auto const stash      = obj->stash_bytes();
+      auto const stash_base = obj->stash_offset();
+      if (slice.host_chunks.empty()) {
+        std::memcpy(
+          slice.host_buffer, stash.data() + (slice.range.offset - stash_base), slice.range.size);
+        if (observer != nullptr) {
+          ReadyChunk const ready_chunk{
+            slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer};
+          observer->on_ready_batch(std::span<ReadyChunk const>{&ready_chunk, 1});
+        }
+      } else {
+        constexpr std::size_t max_batch = 32;
+        std::array<ReadyChunk, max_batch> batch{};
+        std::size_t count = 0;
+        for (auto const& chunk : slice.host_chunks) {
+          std::memcpy(
+            chunk.data, stash.data() + (chunk.range.offset - stash_base), chunk.range.size);
+          if (observer != nullptr) {
+            batch[count++] =
+              ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data};
+            if (count == max_batch) {
+              observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
+              count = 0;
+            }
+          }
+        }
+        if (observer != nullptr && count != 0) {
+          observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
+        }
+      }
+
+      reactor._queued_bytes.fetch_sub(slice_size, std::memory_order_relaxed);
+      node->consume_bytes(slice_size);
+      node->finish_current_slice();
+      if (node->empty()) {
+        destroy_incoming(active);
+        owner->on_complete();
+      }
+      return;
+    }
+
+    try {
+      auto const target = dynamic_segment_target(
+        reactor._queued_bytes.load(std::memory_order_relaxed), free_connections, cfg);
+      std::vector<ByteRange> segments;
+      if (slice.host_chunks.empty()) {
+        segments = plan_contiguous_segments(slice.range, target, cfg.max_segment_bytes);
+      } else {
+        segments = plan_scatter_segments(slice.host_chunks, target, cfg.max_segment_bytes);
+      }
+      if (segments.empty()) {
+        throw std::runtime_error("kvikio: empty physical segment plan for HTTP slice");
+      }
+
+      std::shared_ptr<HttpSliceProgress> progress;
+      if (observer != nullptr) {
+        if (slice.host_chunks.empty() && segments.size() > 1U) {
+          progress                       = std::make_shared<HttpSliceProgress>();
+          progress->contiguous_remaining = slice.range.size;
+        } else if (!slice.host_chunks.empty()) {
+          bool any_split = false;
+          for (auto const& chunk : slice.host_chunks) {
+            if (chunk.range.size > cfg.max_segment_bytes) {
+              any_split = true;
+              break;
+            }
+          }
+          if (any_split) {
+            progress = std::make_shared<HttpSliceProgress>();
+            progress->chunk_remaining.resize(slice.host_chunks.size());
+            for (std::size_t c = 0; c < slice.host_chunks.size(); ++c) {
+              progress->chunk_remaining[c] = slice.host_chunks[c].range.size;
+            }
+          }
+        }
+      }
+
+      std::vector<std::unique_ptr<HttpDataOp>> expanded;
+      expanded.reserve(segments.size());
+      std::size_t chunk_scan = 0;
+      for (auto const seg : segments) {
+        auto op           = std::make_unique<HttpDataOp>();
+        op->owner         = owner;
+        op->object        = obj;
+        op->observer      = observer;
+        op->slice_index   = slice_index;
+        op->io_rng        = seg;
+        op->progress      = progress;
+        op->logical_bytes = seg.size;
+
+        if (slice.host_chunks.empty()) {
+          auto* const base = static_cast<std::uint8_t*>(slice.host_buffer);
+          op->iovecs.push_back(iovec{base + (seg.offset - slice.range.offset), seg.size});
+        } else {
+          while (chunk_scan < slice.host_chunks.size() &&
+                 slice.host_chunks[chunk_scan].range.end() <= seg.offset) {
+            ++chunk_scan;
+          }
+          op->first_chunk = chunk_scan;
+          std::size_t c   = chunk_scan;
+          std::size_t cov = 0;
+          while (c < slice.host_chunks.size() && slice.host_chunks[c].range.offset < seg.end()) {
+            auto const& chunk  = slice.host_chunks[c];
+            auto const ov_lo   = std::max(seg.offset, chunk.range.offset);
+            auto const ov_hi   = std::min(seg.end(), chunk.range.end());
+            auto const ov_size = ov_hi - ov_lo;
+            if (ov_size != 0) {
+              auto* const base = static_cast<std::uint8_t*>(chunk.data);
+              op->iovecs.push_back(iovec{base + (ov_lo - chunk.range.offset), ov_size});
+              cov += ov_size;
+            }
+            ++c;
+          }
+          op->last_chunk = c;
+          if (cov != seg.size) {
+            throw std::runtime_error("kvikio: scatter chunks do not cover HTTP physical segment");
+          }
+          // Keep `chunk_scan` at the last chunk if it extends beyond `seg.end()`.
+          if (c > chunk_scan && slice.host_chunks[c - 1U].range.end() > seg.end()) {
+            chunk_scan = c - 1U;
+          } else {
+            chunk_scan = c;
+          }
+        }
+        expanded.push_back(std::move(op));
+      }
+
+      // Strong exception safety: commit all ops to `pending` before mutating credits or `active`.
+      auto const pending_before = pending.size();
+      try {
+        for (auto& op : expanded) {
+          pending.push_back(std::move(op));
+        }
+      } catch (...) {
+        while (pending.size() != pending_before) {
+          pending.pop_back();
+        }
+        throw;
+      }
+
+      // Advance `node` and adjust `RequestCore` credits atomically.
+      node->consume_bytes(slice_size);
+      node->finish_current_slice();
+      if (node->empty()) {
+        // Transfer `node`'s 1 credit to the first expanded op; add remaining `M - 1`.
+        if (expanded.size() > 1U) { owner->add_tasks(expanded.size() - 1U); }
+        destroy_incoming(active);
+      } else {
+        // `node` keeps its 1 credit for remaining slices; add `M` credits for the new ops.
+        owner->add_tasks(expanded.size());
+      }
+    } catch (...) {
+      cancel_incoming_node(active, std::current_exception());
+    }
+  }
+
+  [[nodiscard]] std::unique_ptr<HttpDataOp> next_fresh_data(std::size_t free_connections) noexcept
+  {
+    for (;;) {
+      while (!pending.empty() && !pending.front()->owner->should_continue()) {
+        auto op = std::move(pending.front());
+        pending.pop_front();
+        reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+        fail_data(op, canceled_error());
+      }
+      if (!pending.empty()) {
+        auto op = std::move(pending.front());
+        pending.pop_front();
+        reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+        return op;
+      }
+
+      // Refill active slots from the 2-tier intake queues.
+      if (active_high.node == nullptr && take_high_incoming(active_high)) {
+        ++stats.requests_started;
+      }
+      if (active_low.node == nullptr && take_low_incoming(active_low)) { ++stats.requests_started; }
+
+      bool const has_high = active_high.node != nullptr;
+      bool const has_low  = active_low.node != nullptr;
+      if (!has_high && !has_low) {
+        high_streak = 0;
+        return nullptr;
+      }
+
+      if (has_high && (!has_low || high_streak < high_priority_burst_limit)) {
+        if (has_low) { ++high_streak; }
+        expand_node(active_high, free_connections);
+      } else {
+        high_streak = 0;
+        expand_node(active_low, free_connections);
+      }
+    }
+  }
+
+  [[nodiscard]] WorkItem next_work(std::size_t free_connections) noexcept
+  {
+    WorkItem w{};
+    if (!ready.empty()) {
+      w = std::move(ready.front());
+      ready.pop_front();
+      return w;
+    }
+
+    bool const data_waiting = has_any_waiting_data();
+    if (!data_waiting) { control_streak = 0; }
+    std::size_t const control_cap =
+      data_waiting ? std::max<std::size_t>(1U, slots.size() / 2U) : slots.size();
+
+    if (active_control_slots() < control_cap && control_streak < control_cap) {
+      while (take_control(w.ctl)) {
+        if (w.ctl != nullptr) {
+          if (data_waiting) { ++control_streak; }
+          return w;
+        }
+      }
+    }
+
+    w.data = next_fresh_data(free_connections);
+    if (w.data != nullptr) {
+      control_streak = 0;
+      return w;
+    }
+
+    while (take_control(w.ctl)) {
+      if (w.ctl != nullptr) { return w; }
+    }
+    return w;
+  }
+
+  void start_data(std::size_t idx, std::unique_ptr<HttpDataOp> op)
+  {
+    auto& slot      = slots[idx];
+    slot.data       = std::move(op);
+    auto& d         = *slot.data;
+    auto const& obj = *d.object;
+    try {
+      net::exchange x{};
+      x.method = method::get;
+      x.range  = std::pair<std::uint64_t, std::uint64_t>{
+        static_cast<std::uint64_t>(d.io_rng.offset),
+        static_cast<std::uint64_t>(d.io_rng.offset + d.io_rng.size - 1U)};
+      x.target           = net::body_target::sink;
+      x.sink             = d.iovecs;
+      x.accept_status    = 0;
+      x.require_length   = true;
+      x.fresh_connection = d.fresh;
+      d.fresh            = false;
+
+      if (auto const expected = obj.etag(); !expected.empty()) {
+        x.if_match      = std::string{expected};
+        x.expected_etag = std::string{expected};
+      }
+      // Data-plane GETs use the stall detector only (never a fixed wall-clock request_timeout_s).
+      if (cfg.stall_speed_limit_bytes > 0 && cfg.stall_time_s > 0) {
+        x.stall_bytes_per_s = static_cast<std::uint64_t>(cfg.stall_speed_limit_bytes);
+        x.stall_time        = std::chrono::seconds{cfg.stall_time_s};
+      }
+
+      if (obj.origin_kind() == RemoteObjectImpl::OriginKind::S3) {
+        if (cfg.authorizer == nullptr) {
+          throw CredentialError("kvikio: s3:// request requires HttpOptions::authorizer");
+        }
+        auto auth      = cfg.authorizer->authorize(obj.s3_ref(), HttpMethod::GET, presign_ttl(cfg));
+        auto validated = validate_authorized_s3_request(obj.static_headers(), auth);
+        x.url          = std::move(auth.url);
+        append_headers_to_exchange(validated.headers, x.headers);
+      } else {
+        if (cfg.authorizer != nullptr) {
+          auto auth = cfg.authorizer->authorize_url(obj.path(), HttpMethod::GET, presign_ttl(cfg));
+          auto validated =
+            validate_authorized_direct_request(obj.direct_binding(), obj.static_headers(), auth);
+          x.url = std::move(auth.url);
+          append_headers_to_exchange(validated.headers, x.headers);
+        } else {
+          x.url = std::string{obj.path()};
+          append_headers_to_exchange(obj.static_headers(), x.headers);
+        }
+      }
+
+      transport->submit(idx, std::move(x));
+      ++inflight;
+      stats.max_inflight = std::max<std::uint64_t>(stats.max_inflight, inflight);
+    } catch (...) {
+      fail_data(slot.data, std::current_exception());
+      release_slot(idx);
+    }
+  }
+
+  void start_control(std::size_t idx, std::shared_ptr<HttpControlJob> job)
+  {
+    if (job->canceled.load(std::memory_order_acquire)) {
+      ++stats.failures;
+      job->error = make_canceled_exception("kvikio: HTTP control request canceled");
+      complete_control_job(job);
+      return;
+    }
+    auto& slot = slots[idx];
+    slot.ctl   = job;
+    try {
+      net::exchange x{};
+      x.timeout             = control_timeout(cfg);
+      x.fresh_connection    = job->fresh_connection;
+      x.capture_full_etag   = job->capture_full_etag;
+      job->fresh_connection = false;
+
+      HttpMethod const http_method =
+        (job->kind == HttpControlJob::Kind::HEAD) ? HttpMethod::HEAD : HttpMethod::GET;
+
+      if (job->kind == HttpControlJob::Kind::HEAD) {
+        x.method        = method::head;
+        x.target        = net::body_target::discard;
+        x.accept_status = 200;
+      } else {
+        throw std::logic_error("kvikio: unsupported HTTP control job kind");
+      }
+
+      if (job->origin == RemoteObjectImpl::OriginKind::S3) {
+        if (cfg.authorizer == nullptr) {
+          throw CredentialError("kvikio: s3:// control request requires HttpOptions::authorizer");
+        }
+        auto auth      = cfg.authorizer->authorize(job->s3_ref, http_method, presign_ttl(cfg));
+        auto validated = validate_authorized_s3_request(job->static_headers, auth);
+        x.url          = std::move(auth.url);
+        append_headers_to_exchange(validated.headers, x.headers);
+      } else {
+        if (cfg.authorizer != nullptr) {
+          auto auth = cfg.authorizer->authorize_url(job->direct_url, http_method, presign_ttl(cfg));
+          auto validated =
+            validate_authorized_direct_request(*job->direct_binding, job->static_headers, auth);
+          x.url = std::move(auth.url);
+          append_headers_to_exchange(validated.headers, x.headers);
+        } else {
+          x.url = job->direct_url;
+          append_headers_to_exchange(job->static_headers, x.headers);
+        }
+      }
+
+      transport->submit(idx, std::move(x));
+    } catch (...) {
+      ++stats.failures;
+      job->error = std::current_exception();
+      release_slot(idx);
+      complete_control_job(job);
+    }
+  }
+
+  void submit()
+  {
+    for (;;) {
+      int slot = pick_slot();
+      if (slot < 0) { break; }
+      auto w = next_work(free_slots());
+      if (!w) { break; }
+      if ((w.data != nullptr && w.data->fresh) || (w.ctl != nullptr && w.ctl->fresh_connection)) {
+        if (int const empty = pick_empty_slot(); empty >= 0) { slot = empty; }
+      }
+      auto const idx = static_cast<std::size_t>(slot);
+      if (w.ctl != nullptr) {
+        start_control(idx, std::move(w.ctl));
+        continue;
+      }
+      if (!w.data->owner->should_continue()) {
+        fail_data(w.data, canceled_error());
+        continue;
+      }
+      start_data(idx, std::move(w.data));
+    }
+    if (!uring_wait) { transport->flush(); }
+  }
+
+  void abort_canceled() noexcept
+  {
+    bool aborted_any = false;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].data != nullptr && !slots[i].data->owner->should_continue()) {
+        transport->abort(i);
+        aborted_any = true;
+      } else if (slots[i].ctl != nullptr &&
+                 slots[i].ctl->canceled.load(std::memory_order_acquire)) {
+        transport->abort(i);
+        aborted_any = true;
+      }
+    }
+    if (aborted_any && !uring_wait) { transport->flush(); }
+
+    // Immediately fail stopped/canceled work waiting in retry heap, ready, pending, and active.
+    // Allocation-free: compact `retry_heap` in-place so `noexcept` can never throw `bad_alloc`.
+    if (!retry_heap.empty()) {
+      bool changed = false;
+      for (std::size_t i = 0; i < retry_heap.size();) {
+        auto& entry = retry_heap[i];
+        bool const data_canceled =
+          entry.work.data != nullptr && !entry.work.data->owner->should_continue();
+        bool const ctl_canceled =
+          entry.work.ctl != nullptr && entry.work.ctl->canceled.load(std::memory_order_acquire);
+        if (data_canceled || ctl_canceled) {
+          auto removed = std::move(entry);
+          if (i + 1U < retry_heap.size()) { entry = std::move(retry_heap.back()); }
+          retry_heap.pop_back();
+          if (removed.work.data != nullptr) {
+            fail_data(removed.work.data, canceled_error());
+          } else if (removed.work.ctl != nullptr) {
+            ++stats.failures;
+            removed.work.ctl->error =
+              make_canceled_exception("kvikio: HTTP control request canceled");
+            complete_control_job(removed.work.ctl);
+          }
+          changed = true;
+        } else {
+          ++i;
+        }
+      }
+      if (changed) {
+        std::make_heap(retry_heap.begin(), retry_heap.end(), retry_later);
+        arm_retry_timer();
+      }
+    }
+
+    for (auto it = ready.begin(); it != ready.end();) {
+      if (it->data != nullptr && !it->data->owner->should_continue()) {
+        auto op = std::move(it->data);
+        it      = ready.erase(it);
+        fail_data(op, canceled_error());
+      } else if (it->ctl != nullptr && it->ctl->canceled.load(std::memory_order_acquire)) {
+        auto ctl = std::move(it->ctl);
+        it       = ready.erase(it);
+        ++stats.failures;
+        ctl->error = make_canceled_exception("kvikio: HTTP control request canceled");
+        complete_control_job(ctl);
+      } else {
+        ++it;
+      }
+    }
+
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (!(*it)->owner->should_continue()) {
+        auto op = std::move(*it);
+        it      = pending.erase(it);
+        reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+        fail_data(op, canceled_error());
+      } else {
+        ++it;
+      }
+    }
+
+    if (active_high.node != nullptr && !active_high.node->owner->should_continue()) {
+      cancel_incoming_node(active_high, canceled_error());
+    }
+    if (active_low.node != nullptr && !active_low.node->owner->should_continue()) {
+      cancel_incoming_node(active_low, canceled_error());
+    }
+
+    // Drain stopped/canceled items from `_intake_mutex` queues without allocating (preserving FIFO
+    // order of remaining non-canceled items) and complete each outside the lock.
+    auto pop_next_canceled_node = [&](std::deque<IncomingNode>& q,
+                                      IncomingNode& out) noexcept -> bool {
+      std::lock_guard lock{reactor._intake_mutex};
+      for (auto it = q.begin(); it != q.end(); ++it) {
+        if (it->node != nullptr && !it->node->owner->should_continue()) {
+          out = *it;
+          q.erase(it);
+          return true;
+        }
+      }
+      return false;
+    };
+    IncomingNode canceled_node{};
+    while (pop_next_canceled_node(reactor._high_incoming, canceled_node)) {
+      cancel_incoming_node(canceled_node, canceled_error());
+    }
+    while (pop_next_canceled_node(reactor._low_incoming, canceled_node)) {
+      cancel_incoming_node(canceled_node, canceled_error());
+    }
+
+    auto pop_next_canceled_control = [&](std::shared_ptr<HttpControlJob>& out) noexcept -> bool {
+      std::lock_guard lock{reactor._intake_mutex};
+      for (auto it = reactor._control_incoming.begin(); it != reactor._control_incoming.end();
+           ++it) {
+        if (*it != nullptr && (*it)->canceled.load(std::memory_order_acquire)) {
+          out = std::move(*it);
+          reactor._control_incoming.erase(it);
+          return true;
+        }
+      }
+      return false;
+    };
+    std::shared_ptr<HttpControlJob> canceled_ctl;
+    while (pop_next_canceled_control(canceled_ctl)) {
+      ++stats.failures;
+      canceled_ctl->error = make_canceled_exception("kvikio: HTTP control request canceled");
+      complete_control_job(canceled_ctl);
+      canceled_ctl.reset();
+    }
+  }
+
+  void count_status(unsigned status) noexcept
+  {
+    switch (status / 100U) {
+      case 2U: ++stats.responses_2xx; break;
+      case 3U: ++stats.responses_3xx; break;
+      case 4U: ++stats.responses_4xx; break;
+      case 5U: ++stats.responses_5xx; break;
+      default: break;
+    }
+  }
+
+  void retry_data(std::unique_ptr<HttpDataOp> op,
+                  response_meta const& meta,
+                  bool is_auth,
+                  unsigned status,
+                  std::error_code ec,
+                  std::string const& reason) noexcept
+  {
+    WorkItem w{std::move(op), {}};
+    try {
+      auto& d          = *w.data;
+      auto const& path = d.object->redacted_path();
+      if (!d.owner->should_continue()) {
+        fail_data(w.data, canceled_error());
+        return;
+      }
+      bool const within_total = (d.total_attempts + 1U < cfg.max_retry_attempts);
+      bool const within_auth  = (!is_auth) || (d.auth_attempts + 1U < cfg.max_auth_retry_attempts);
+      if (!within_total || !within_auth) {
+        if (is_auth) {
+          fail_data(w.data,
+                    std::make_exception_ptr(CredentialError("kvikio: authorization failed (" +
+                                                            reason + ") for " + path)));
+        } else if (!ec && (status == 429U || status == 503U)) {
+          fail_data(w.data,
+                    std::make_exception_ptr(std::system_error(
+                      make_error_code(errc::throttled),
+                      "kvikio: throttled after retries (" + reason + ") for " + path)));
+        } else {
+          fail_data(w.data,
+                    std::make_exception_ptr(
+                      std::system_error(make_error_code(errc::retries_exhausted),
+                                        "kvikio: exhausted retries (" + reason + ") for " + path)));
+        }
+        return;
+      }
+
+      auto const delay = compute_backoff(d.total_attempts, meta, cfg);
+      try {
+        KVIKIO_LOG_WARN("kvikio: retrying HTTP GET for '%s' after %s (attempt %zu/%zu)",
+                        path.c_str(),
+                        reason.c_str(),
+                        d.total_attempts + 1U,
+                        cfg.max_retry_attempts);
+      } catch (...) {
+      }
+      ++d.total_attempts;
+      if (is_auth) { ++d.auth_attempts; }
+      schedule_retry(w, delay);
+      if (is_auth) { ++stats.auth_retries; }
+    } catch (...) {
+      auto const err = std::current_exception();
+      fail_work(w, err, err);
+    }
+  }
+
+  void finish_data(std::size_t idx, net::exchange_result& r)
+  {
+    auto& slot        = slots[idx];
+    auto& d           = *slot.data;
+    auto const& obj   = *d.object;
+    auto const ec     = r.ec;
+    auto const status = static_cast<unsigned>(r.meta.status);
+    auto const io_rng = d.io_rng;
+
+    // 1. Free retry on stale keep-alive connection that closed before any response byte.
+    if (ec == make_error_code(errc::stale_connection) && !d.stale_retried) {
+      if (!d.owner->should_continue()) {
+        fail_data(slot.data, canceled_error());
+        return;
+      }
+      d.stale_retried = true;
+      d.fresh         = true;
+      ++stats.stale_retries;
+      push_ready(WorkItem{std::move(slot.data), {}}, /*front=*/true);
+      return;
+    }
+
+    // 2. Pure cancellation (independent I/O errors take precedence via `uring_transport`).
+    if (ec == canceled_error() || ec == make_error_code(errc::operation_canceled)) {
+      fail_data(slot.data, canceled_error());
+      return;
+    }
+
+    auto const expected_etag = obj.etag();
+    auto observed_etag_str   = [&]() -> std::string {
+      if (!r.full_etag.empty()) { return r.full_etag; }
+      return std::string{r.meta.etag.view()};
+    };
+
+    // 3. HTTP 412 Precondition Failed (including stalled error body): terminal ObjectChangedError.
+    if (!ec && status == 412U) {
+      fail_data(slot.data,
+                std::make_exception_ptr(ObjectChangedError(
+                  std::string{obj.path()}, std::string{expected_etag}, observed_etag_str())));
+      return;
+    }
+
+    bool const full_object   = (io_rng.offset == 0 && io_rng.size == obj.size());
+    bool const range_status  = (status == 206U) || (status == 200U && full_object);
+    bool const complete_body = r.body_complete && r.body_bytes == io_rng.size;
+
+    // 4. 206 Partial Content Content-Range validation.
+    if (!ec && status == 206U) {
+      auto const& cr        = r.meta.range;
+      auto const want_first = static_cast<std::uint64_t>(io_rng.offset);
+      auto const want_last  = want_first + io_rng.size - 1U;
+      if (!cr.has_value() || cr->unsatisfied) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(std::system_error(
+                    make_error_code(errc::content_range_mismatch),
+                    "kvikio: 206 missing or unsatisfied Content-Range (" +
+                      describe_content_range(r.meta) + ") for " + obj.redacted_path())));
+        return;
+      }
+      if (cr->complete != unknown_length && cr->complete != obj.size()) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(ObjectChangedError(
+                    std::string{obj.path()}, std::string{expected_etag}, observed_etag_str())));
+        return;
+      }
+      if (cr->complete == unknown_length || cr->first != want_first || cr->last != want_last ||
+          cr->complete != obj.size()) {
+        fail_data(
+          slot.data,
+          std::make_exception_ptr(std::system_error(
+            make_error_code(errc::content_range_mismatch),
+            "kvikio: 206 Content-Range mismatch (got '" + describe_content_range(r.meta) +
+              "', requested bytes " + std::to_string(want_first) + "-" + std::to_string(want_last) +
+              "/" + std::to_string(obj.size()) + ") for " + obj.redacted_path())));
+        return;
+      }
+      if (!r.meta.content_length.has_value() || *r.meta.content_length != io_rng.size) {
+        fail_data(
+          slot.data,
+          std::make_exception_ptr(std::system_error(
+            make_error_code(errc::http_length_mismatch),
+            "kvikio: 206 Content-Length mismatch (got " +
+              (r.meta.content_length.has_value() ? std::to_string(*r.meta.content_length)
+                                                 : std::string{"<missing>"}) +
+              ", expected " + std::to_string(io_rng.size) + ") for " + obj.redacted_path())));
+        return;
+      }
+    }
+
+    // 5. 200 OK validation: only valid for full-object reads with matching total length.
+    if (!ec && status == 200U) {
+      if (!full_object) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(std::system_error(
+                    make_error_code(errc::range_ignored),
+                    "kvikio: server ignored Range header for " + obj.redacted_path())));
+        return;
+      }
+      if (!r.meta.content_length.has_value()) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(std::system_error(
+                    make_error_code(errc::http_length_mismatch),
+                    "kvikio: 200 response missing Content-Length for " + obj.redacted_path())));
+        return;
+      }
+      if (*r.meta.content_length != obj.size()) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(ObjectChangedError(
+                    std::string{obj.path()}, std::string{expected_etag}, observed_etag_str())));
+        return;
+      }
+    }
+
+    // 6. Strong ETag validation on 206/200 (in-place untruncated match via `response_parser`).
+    if (!ec && range_status && !expected_etag.empty() &&
+        r.meta.etag_match != etag_match_state::matched) {
+      fail_data(slot.data,
+                std::make_exception_ptr(ObjectChangedError(
+                  std::string{obj.path()}, std::string{expected_etag}, observed_etag_str())));
+      return;
+    }
+
+    // 7. Full acceptance -> publish ready chunks and settle credit.
+    if (!ec && range_status && complete_body) {
+      ++stats.gets;
+      stats.get_bytes += io_rng.size;
+      d.publish_ready_chunks();
+      auto* const owner = d.owner;
+      slot.data.reset();
+      owner->on_complete();
+      return;
+    }
+
+    // 8. Retry classification (single unified total cap + auth sub-cap).
+    bool const short_read = (!ec && range_status && !complete_body);
+    bool const transient_retriable =
+      short_read || (ec && is_retriable(ec)) || (!ec && is_retriable_status(status));
+    bool const can_auth_retry = (obj.origin_kind() == RemoteObjectImpl::OriginKind::S3) ||
+                                (cfg.authorizer != nullptr && cfg.authorizer->handles_url_auth());
+    bool const auth_retriable = !ec && (status == 401U || status == 403U) && can_auth_retry;
+    auto const reason         = ec           ? ec.message()
+                                : short_read ? std::string{"short read"}
+                                             : ("HTTP " + std::to_string(status));
+
+    // 9. If stopped, suppress retries and deliver canceled_error() for retriable/ambiguous cases,
+    //    while preserving terminal non-retriable failures (`ec` or HTTP 404/400/416/3xx).
+    if (!d.owner->should_continue()) {
+      if (short_read || transient_retriable || auth_retriable || (status == 0U && !ec)) {
+        fail_data(slot.data, canceled_error());
+      } else if (ec) {
+        fail_data(slot.data,
+                  std::make_exception_ptr(std::system_error(
+                    ec, "kvikio: " + ec.message() + " for " + obj.redacted_path())));
+      } else {
+        fail_data(slot.data,
+                  std::make_exception_ptr(std::system_error(
+                    make_http_error(status),
+                    "kvikio: HTTP " + std::to_string(status) + " for " + obj.redacted_path())));
+      }
+      return;
+    }
+
+    if (transient_retriable) {
+      retry_data(std::move(slot.data), r.meta, /*is_auth=*/false, status, ec, reason);
+      return;
+    }
+    if (auth_retriable) {
+      retry_data(std::move(slot.data), r.meta, /*is_auth=*/true, status, ec, reason);
+      return;
+    }
+
+    // 10. Non-retriable failure.
+    if (ec) {
+      fail_data(slot.data,
+                std::make_exception_ptr(std::system_error(
+                  ec, "kvikio: " + ec.message() + " for " + obj.redacted_path())));
+    } else if (status != 0U) {
+      fail_data(slot.data,
+                std::make_exception_ptr(std::system_error(
+                  make_http_error(status),
+                  "kvikio: HTTP " + std::to_string(status) + " for " + obj.redacted_path())));
+    } else {
+      fail_data(slot.data,
+                std::make_exception_ptr(std::runtime_error("kvikio: HTTP GET failed (" + reason +
+                                                           ") for " + obj.redacted_path())));
+    }
+  }
+
+  void finish_control(std::size_t idx, net::exchange_result& r) noexcept
+  {
+    WorkItem w{{}, std::move(slots[idx].ctl)};
+    release_slot(idx);
+    try {
+      auto& job = *w.ctl;
+      if (r.ec == make_error_code(errc::stale_connection) && !job.stale_retried) {
+        if (job.canceled.load(std::memory_order_acquire)) {
+          ++stats.failures;
+          job.error = make_canceled_exception("kvikio: HTTP control request canceled");
+          complete_control_job(w.ctl);
+          return;
+        }
+        job.stale_retried    = true;
+        job.fresh_connection = true;
+        ++stats.stale_retries;
+        push_ready(std::move(w), /*front=*/true);
+        return;
+      }
+
+      if (r.ec == canceled_error() || r.ec == make_error_code(errc::operation_canceled)) {
+        ++stats.failures;
+        job.error = make_canceled_exception("kvikio: HTTP control request canceled");
+        complete_control_job(w.ctl);
+        return;
+      }
+
+      // Control plane retries stale keep-alive (1x free above) and transient failures only.
+      // 401/403 surface immediately as HTTP status errors (never auth-retried or rewritten to
+      // CredentialError).
+      auto const status    = static_cast<unsigned>(r.meta.status);
+      bool const transient = (r.ec && is_retriable(r.ec)) || (!r.ec && is_retriable_status(status));
+      if (transient) {
+        if (job.canceled.load(std::memory_order_acquire)) {
+          ++stats.failures;
+          job.error = make_canceled_exception("kvikio: HTTP control request canceled");
+          complete_control_job(w.ctl);
+          return;
+        }
+        job.last_error = r.ec ? r.ec.message() : ("HTTP " + std::to_string(status));
+        if (job.attempt + 1U < cfg.max_retry_attempts) {
+          try {
+            KVIKIO_LOG_WARN("kvikio: retrying HTTP control request for '%s' after %s (%zu/%zu)",
+                            job.redacted_path.c_str(),
+                            job.last_error.c_str(),
+                            job.attempt + 1U,
+                            cfg.max_retry_attempts);
+          } catch (...) {
+          }
+          auto const delay = compute_backoff(job.attempt, r.meta, cfg);
+          ++job.attempt;
+          schedule_retry(w, delay);
+          return;
+        }
+        job.exhausted = true;
+      }
+
+      if (job.exhausted) {
+        ++stats.failures;
+        if (!r.ec && (status == 429U || status == 503U)) {
+          job.ec    = make_error_code(errc::throttled);
+          job.error = std::make_exception_ptr(std::system_error(
+            job.ec,
+            "kvikio: throttled after retries (" + job.last_error + ") for " + job.redacted_path));
+        } else {
+          job.ec    = make_error_code(errc::retries_exhausted);
+          job.error = std::make_exception_ptr(std::system_error(
+            job.ec, "kvikio: exhausted retries (" + job.last_error + ") for " + job.redacted_path));
+        }
+        job.result = std::move(r);
+        complete_control_job(w.ctl);
+        return;
+      }
+
+      bool const ok = !r.ec && (job.kind != HttpControlJob::Kind::HEAD || status == 200U);
+      if (ok) {
+        if (job.kind == HttpControlJob::Kind::HEAD) { ++stats.heads; }
+        ++stats.control_requests;
+      } else {
+        ++stats.failures;
+      }
+      job.ec     = r.ec;
+      job.result = std::move(r);
+      complete_control_job(w.ctl);
+    } catch (...) {
+      auto const err = std::current_exception();
+      fail_work(w, err, err);
+    }
+  }
+
+  void process_completions()
+  {
+    auto& completed = transport->poll();
+    if (transport->take_watch_events()) { drain_event_or_timer_fd(reactor._wakeup_fd); }
+    for (auto& c : completed) {
+      auto& slot = slots[c.slot];
+      count_status(c.result.meta.status);
+      if (slot.data != nullptr) {
+        assert(inflight > 0);
+        --inflight;
+        try {
+          finish_data(c.slot, c.result);
+        } catch (...) {
+          fail_data(slot.data, std::current_exception());
+        }
+        release_slot(c.slot);
+      } else if (slot.ctl != nullptr) {
+        finish_control(c.slot, c.result);
+      }
+    }
+  }
+
+  [[nodiscard]] bool has_immediate_local_work() const noexcept
+  {
+    bool const free_slot = (pick_slot() >= 0);
+    if (!free_slot) { return false; }
+    return !ready.empty() || !pending.empty() || active_high.node != nullptr ||
+           active_low.node != nullptr;
+  }
+
+  void wait_for_events()
+  {
+    bool should_sleep = !has_immediate_local_work();
+    if (should_sleep) {
+      bool const free_slot = (pick_slot() >= 0);
+      std::lock_guard lock{reactor._intake_mutex};
+      if (reactor._stop_requested || reactor._abort_requested) {
+        should_sleep = false;
+      } else if (free_slot && (!reactor._control_incoming.empty() || has_incoming_data_locked())) {
+        should_sleep = false;
+      } else {
+        reactor._sleeping = true;
+      }
+    }
+
+    auto clear_sleeping = [&]() noexcept {
+      if (should_sleep) {
+        std::lock_guard lock{reactor._intake_mutex};
+        reactor._sleeping = false;
+      }
+    };
+
+    if (!should_sleep) {
+      if (uring_wait) { transport->wait(std::chrono::microseconds{0}); }
+      return;
+    }
+
+    std::chrono::microseconds timeout_us = transport->timeout_us();
+    if (uring_wait && !retry_heap.empty()) {
+      auto const now = clock_type::now();
+      auto const due =
+        retry_heap.front().due > now
+          ? std::chrono::duration_cast<std::chrono::microseconds>(retry_heap.front().due - now)
+          : std::chrono::microseconds{0};
+      timeout_us = (timeout_us.count() < 0) ? due : std::min(timeout_us, due);
+    }
+
+    ++stats.waits;
+    if (uring_wait) {
+      transport->wait(timeout_us);
+      clear_sleeping();
+      return;
+    }
+
+    if (timeout_us.count() == 0) {
+      clear_sleeping();
+      return;
+    }
+
+    timespec ts{};
+    timespec const* tsp = nullptr;
+    if (timeout_us.count() > 0) {
+      ts.tv_sec  = timeout_us.count() / 1'000'000LL;
+      ts.tv_nsec = (timeout_us.count() % 1'000'000LL) * 1000LL;
+      tsp        = &ts;
+    }
+    std::array<epoll_event, 8> events{};
+    int const n           = epoll_wait_precise(epoll_fd.get(), events, tsp);
+    int const saved_errno = (n < 0) ? errno : 0;
+    clear_sleeping();
+    if (n < 0 && saved_errno != EINTR) {
+      throw std::system_error(saved_errno, std::generic_category(), "kvikio: epoll_pwait2 failed");
+    }
+    for (int i = 0; i < n; ++i) {
+      int const fd = events[static_cast<std::size_t>(i)].data.fd;
+      if (fd == reactor._wakeup_fd || fd == retry_timer_fd.get()) { drain_event_or_timer_fd(fd); }
+    }
+  }
+
+  void publish_stats() noexcept
+  {
+    auto const& t            = transport->counters();
+    auto s                   = stats;
+    s.established            = transport->established_count();
+    s.connects               = t.connects;
+    s.connect_failures       = t.connect_failures;
+    s.handshakes             = t.handshakes;
+    s.ktls_sessions          = t.ktls_sessions;
+    s.userspace_tls_sessions = t.userspace_tls_sessions;
+    s.ktls_fallbacks         = t.ktls_fallbacks;
+    s.reused                 = t.reused;
+    s.closed                 = t.closed;
+    s.idle_closes            = t.idle_closes;
+    s.dead_closes            = t.dead_closes;
+    s.stale_failures         = t.stale_failures;
+    s.sends                  = t.sends;
+    s.recvs                  = t.recvs;
+    s.bytes_sent             = t.bytes_sent;
+    s.recv_direct_bytes      = t.recv_direct_bytes;
+    s.recv_scratch_bytes     = t.recv_scratch_bytes;
+    s.timeouts               = t.timeouts;
+    s.stalls                 = t.stalls;
+    s.net_errors             = t.errors;
+    s.control_records        = t.control_records;
+    s.mtu_rejects            = t.mtu_rejects;
+    s.mtu_fallbacks          = t.mtu_fallbacks;
+    s.mss_min                = t.mss_min;
+    s.mss_max                = t.mss_max;
+
+    std::lock_guard lock{reactor._stats_mutex};
+    reactor._published_stats = s;
+  }
+
+  void drain(std::exception_ptr failure) noexcept
+  {
+    ErrorType const data_error =
+      failure != nullptr ? ErrorType{failure} : ErrorType{canceled_error()};
+    std::exception_ptr const control_error =
+      failure != nullptr ? failure : make_canceled_exception("kvikio: HTTP reactor shut down");
+
+    {
+      std::lock_guard lock{reactor._intake_mutex};
+      reactor._accepting = false;
+      reactor._accepting_hint.store(false, std::memory_order_release);
+      if (failure != nullptr && reactor._fatal_error == nullptr) { reactor._fatal_error = failure; }
+    }
+
+    // Cancel and reap all in-kernel SQEs BEFORE releasing/failing any caller buffer.
+    if (transport != nullptr) { transport->shutdown(); }
+
+    for (auto& s : slots) {
+      if (s.data != nullptr) { fail_data(s.data, data_error); }
+      if (s.ctl != nullptr) {
+        ++stats.failures;
+        s.ctl->error = control_error;
+        complete_control_job(s.ctl);
+        s.ctl.reset();
+      }
+    }
+    inflight = 0;
+
+    for (auto& entry : retry_heap) {
+      fail_work(entry.work, data_error, control_error);
+    }
+    retry_heap.clear();
+
+    for (auto& w : ready) {
+      fail_work(w, data_error, control_error);
+    }
+    ready.clear();
+
+    for (auto& op : pending) {
+      if (op == nullptr) { continue; }
+      reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+      fail_data(op, data_error);
+    }
+    pending.clear();
+
+    cancel_incoming_node(active_high, data_error);
+    cancel_incoming_node(active_low, data_error);
+
+    // Pop remaining intake items one-by-one without allocating (libstdc++ default-constructed
+    // `std::deque` allocates on the heap and cannot be used safely inside a `noexcept` OOM drain).
+    auto pop_front_node = [&](std::deque<IncomingNode>& q, IncomingNode& out) noexcept -> bool {
+      std::lock_guard lock{reactor._intake_mutex};
+      if (q.empty()) { return false; }
+      out = q.front();
+      q.pop_front();
+      return true;
+    };
+    IncomingNode rem_node{};
+    while (pop_front_node(reactor._high_incoming, rem_node)) {
+      cancel_incoming_node(rem_node, data_error);
+    }
+    while (pop_front_node(reactor._low_incoming, rem_node)) {
+      cancel_incoming_node(rem_node, data_error);
+    }
+
+    auto pop_front_control = [&](std::shared_ptr<HttpControlJob>& out) noexcept -> bool {
+      std::lock_guard lock{reactor._intake_mutex};
+      if (reactor._control_incoming.empty()) { return false; }
+      out = std::move(reactor._control_incoming.front());
+      reactor._control_incoming.pop_front();
+      return true;
+    };
+    std::shared_ptr<HttpControlJob> rem_job;
+    while (pop_front_control(rem_job)) {
+      if (rem_job == nullptr) { continue; }
+      ++stats.failures;
+      rem_job->error = control_error;
+      complete_control_job(rem_job);
+      rem_job.reset();
+    }
+  }
+
+  void run()
+  {
+    std::exception_ptr failure;
+    try {
+      submit();
+      for (;;) {
+        bool stop_now  = false;
+        bool abort_now = false;
+        {
+          std::lock_guard lock{reactor._intake_mutex};
+          stop_now  = reactor._stop_requested;
+          abort_now = std::exchange(reactor._abort_requested, false);
+        }
+        if (stop_now) { break; }
+        if (abort_now) { abort_canceled(); }
+
+        if (transport->ring_faulted()) {
+          throw std::system_error(transport->ring_fault_error(),
+                                  "kvikio: fatal HTTP io_uring ring error");
+        }
+        if (transport->watch_failed()) {
+          throw std::system_error(transport->watch_error(),
+                                  "kvikio: fatal HTTP io_uring watch_fd poll error");
+        }
+
+        ++stats.passes;
+        publish_stats();
+        wait_for_events();
+        process_completions();
+
+        if (transport->ring_faulted()) {
+          throw std::system_error(transport->ring_fault_error(),
+                                  "kvikio: fatal HTTP io_uring ring error");
+        }
+        if (transport->watch_failed()) {
+          throw std::system_error(transport->watch_error(),
+                                  "kvikio: fatal HTTP io_uring watch_fd poll error");
+        }
+
+        {
+          std::lock_guard lock{reactor._intake_mutex};
+          stop_now  = reactor._stop_requested;
+          abort_now = std::exchange(reactor._abort_requested, false);
+        }
+        if (stop_now) { break; }
+        if (abort_now) { abort_canceled(); }
+
+        collect_due_retries();
+        submit();
+      }
+    } catch (...) {
+      failure = std::current_exception();
+      try {
+        std::rethrow_exception(failure);
+      } catch (std::exception const& e) {
+        KVIKIO_LOG_ERROR("kvikio: HTTP reactor worker fault: %s", e.what());
+        (void)e;
+      } catch (...) {
+      }
+    }
+    drain(failure);
+    publish_stats();
+  }
+};
+
+// -------------------------------------------------------------------------------------------------
+// HttpReactor
+
+HttpReactor::HttpReactor(HttpReactorConfig config) : _config{std::move(config)}
+{
+  assert(_config.options != nullptr);
+  assert(_config.services != nullptr);
+  assert(_config.plan != nullptr);
+  _wakeup_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (_wakeup_fd < 0) {
+    throw std::system_error(errno, std::generic_category(), "kvikio: HTTP reactor eventfd failed");
+  }
+}
+
+HttpReactor::~HttpReactor()
+{
+  shutdown();
+  if (_wakeup_fd >= 0) {
+    ::close(_wakeup_fd);
+    _wakeup_fd = -1;
+  }
+}
+
+void HttpReactor::write_wakeup() noexcept
+{
+  if (_wakeup_fd < 0) { return; }
+  std::uint64_t const one = 1;
+  auto const rc           = ::write(_wakeup_fd, &one, sizeof(one));
+  (void)rc;
+}
+
+void HttpReactor::start()
+{
+  std::mutex start_mutex;
+  std::condition_variable start_cv;
+  bool start_done = false;
+  std::exception_ptr start_error;
+
+  _worker = std::thread([this, &start_mutex, &start_cv, &start_done, &start_error]() noexcept {
+    worker_entry(start_mutex, start_cv, start_done, start_error);
+  });
+
+  {
+    std::unique_lock lock{start_mutex};
+    start_cv.wait(lock, [&] { return start_done; });
+  }
+  if (start_error != nullptr) {
+    if (_worker.joinable()) { _worker.join(); }
+    std::rethrow_exception(start_error);
+  }
+}
+
+void HttpReactor::worker_entry(std::mutex& start_mutex,
+                               std::condition_variable& start_cv,
+                               bool& start_done,
+                               std::exception_ptr& start_error) noexcept
+{
+  _worker_id.store(std::this_thread::get_id(), std::memory_order_release);
+
+  struct WorkerThreadFlagGuard {
+    bool prev{false};
+    WorkerThreadFlagGuard() noexcept : prev{std::exchange(current_thread_in_reactor_worker(), true)}
+    {
+    }
+    ~WorkerThreadFlagGuard() noexcept { current_thread_in_reactor_worker() = prev; }
+  } const worker_flag_guard{};
+
+  if (!_config.thread_name.empty()) {
+    auto const trimmed = _config.thread_name.substr(0, 15);
+    (void)::pthread_setname_np(::pthread_self(), trimmed.c_str());
+  }
+
+  std::unique_ptr<WorkerState> state;
+  try {
+    auto const placement = apply_reactor_thread_placement(
+      *_config.plan, _config.reactor_index, _config.options->raise_reactor_priority);
+    state = std::make_unique<WorkerState>(*this, placement.iowq_cpus);
+  } catch (...) {
+    std::lock_guard lock{start_mutex};
+    start_error = std::current_exception();
+    start_done  = true;
+    start_cv.notify_one();
+    return;
+  }
+
+  {
+    std::lock_guard lock{start_mutex};
+    start_done = true;
+    start_cv.notify_one();
+  }
+
+  struct ExitNotifier {
+    WorkerExitListener* listener{nullptr};
+    ~ExitNotifier() noexcept
+    {
+      if (listener != nullptr) { listener->worker_exited(); }
+    }
+  } const exit_notifier{_config.on_exit};
+
+  state->run();
+  state.reset();
+}
+
+void HttpReactor::enqueue(RequestNode* node, bool heap_owned)
+{
+  assert(node != nullptr);
+  bool accepted    = false;
+  bool wake_needed = false;
+  std::exception_ptr reject_error;
+  {
+    std::lock_guard lock{_intake_mutex};
+    if (_accepting) {
+      auto& queue = (node->priority() == IoPriority::LOW) ? _low_incoming : _high_incoming;
+      queue.push_back(IncomingNode{node, heap_owned});
+      _queued_bytes.fetch_add(node->remaining_bytes(), std::memory_order_relaxed);
+      accepted    = true;
+      wake_needed = _sleeping;
+    } else {
+      reject_error = _fatal_error;
+    }
+  }
+  if (!accepted) {
+    auto* const owner = node->owner;
+    if (heap_owned) { delete node; }
+    if (reject_error != nullptr) {
+      owner->report_error(reject_error);
+    } else {
+      owner->report_error(canceled_error());
+    }
+    return;
+  }
+  if (wake_needed) { write_wakeup(); }
+}
+
+bool HttpReactor::post_control(std::shared_ptr<HttpControlJob> job, std::exception_ptr& fatal_out)
+{
+  assert(job != nullptr);
+  fatal_out = nullptr;
+  {
+    std::lock_guard lock{_intake_mutex};
+    if (!_accepting) {
+      fatal_out = _fatal_error;
+      return false;
+    }
+    _control_incoming.push_back(std::move(job));
+  }
+  write_wakeup();
+  return true;
+}
+
+void HttpReactor::wake_for_abort() noexcept
+{
+  {
+    std::lock_guard lock{_intake_mutex};
+    _abort_requested = true;
+  }
+  write_wakeup();
+}
+
+void HttpReactor::request_stop() noexcept
+{
+  {
+    std::lock_guard lock{_intake_mutex};
+    _stop_requested = true;
+    _accepting      = false;
+    _accepting_hint.store(false, std::memory_order_release);
+  }
+  write_wakeup();
+}
+
+void HttpReactor::shutdown() noexcept
+{
+  request_stop();
+  if (_worker.joinable()) { _worker.join(); }
+}
+
+bool HttpReactor::on_worker_thread() const noexcept
+{
+  return std::this_thread::get_id() == _worker_id.load(std::memory_order_acquire);
+}
+
+HttpTransportStats HttpReactor::stats() const noexcept
+{
+  std::lock_guard lock{_stats_mutex};
+  return _published_stats;
+}
+
+}  // namespace kvikio::experimental::detail::http
