@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <sched.h>
+
 #include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,9 +22,11 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/logger.hpp>
+#include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
 #include "experimental/io_context_impl.hpp"
@@ -35,8 +40,6 @@ namespace kvikio::experimental {
 namespace detail {
 
 namespace {
-
-constexpr std::size_t staging_block_alignment = 4096;
 
 [[nodiscard]] std::uint64_t next_context_id() noexcept
 {
@@ -82,6 +85,9 @@ void validate_host_staging(HostStagingOptions const& staging)
   if (staging.budget_bytes != 0 && has_blocks) {
     throw_invalid("host staging cannot set both budget_bytes and caller-provided blocks");
   }
+  if (staging.blocks.empty() && staging.blocks_owner != nullptr) {
+    throw_invalid("host staging blocks_owner cannot be set without blocks");
+  }
   if (staging.budget_bytes != 0 || has_blocks) {
     if (staging.block_bytes == 0 || staging.block_bytes % staging_block_alignment != 0) {
       throw_invalid("the host staging block size must be a non-zero multiple of 4 KiB");
@@ -92,26 +98,174 @@ void validate_host_staging(HostStagingOptions const& staging)
   }
 }
 
-void validate_options(IoContextOptions const& options)
+[[nodiscard]] std::size_t planned_pool_staging_bytes(HostStagingOptions const& staging,
+                                                     std::size_t num_reactors)
 {
-  if (options.transport != TransportPolicy::POSIX_LIBCURL && options.reactor_groups.empty() &&
-      options.io_uring.num_reactors == 0) {
-    throw_invalid("IoContext needs at least one reactor (io_uring.num_reactors)");
+  if (num_reactors == 0) { throw_invalid("host staging requires at least one reactor"); }
+  validate_host_staging(staging);
+  if (!staging.blocks.empty()) {
+    if (staging.blocks.size() < num_reactors) {
+      throw_invalid("caller-provided host staging requires at least one block per reactor");
+    }
+    if (staging.blocks.size() > std::numeric_limits<std::size_t>::max() / staging.block_bytes) {
+      throw_invalid("host staging size overflows");
+    }
+    return staging.blocks.size() * staging.block_bytes;
+  }
+  if (staging.blocks_owner != nullptr) {
+    throw_invalid("host staging blocks_owner cannot be set without blocks");
+  }
+  if (staging.budget_bytes != 0) {
+    auto const blocks_per_reactor = staging.budget_bytes / staging.block_bytes;
+    if (blocks_per_reactor > std::numeric_limits<std::size_t>::max() / num_reactors) {
+      throw_invalid("host staging block count overflows");
+    }
+    auto const total_blocks = blocks_per_reactor * num_reactors;
+    if (total_blocks > std::numeric_limits<std::size_t>::max() / staging.block_bytes) {
+      throw_invalid("host staging size overflows");
+    }
+    return total_blocks * staging.block_bytes;
+  }
+  return 0;
+}
+
+void validate_transport_and_groups(IoContextOptions const& options)
+{
+  switch (options.transport) {
+    case TransportPolicy::PREFER_IO_URING:
+    case TransportPolicy::IO_URING:
+    case TransportPolicy::POSIX_LIBCURL: break;
+    default: throw_invalid("unknown IoContext transport policy");
   }
   validate_host_staging(options.host_staging);
-  for (auto const& group : options.reactor_groups) {
-    if (group.host_staging.has_value()) { validate_host_staging(*group.host_staging); }
-  }
-  if (options.host_staging.budget_bytes != 0) {
-    throw NotImplementedError("kvikio: self-allocated host staging is not implemented yet");
-  }
   if (!options.reactor_groups.empty()) {
-    throw NotImplementedError("kvikio: per-GPU reactor groups are not implemented yet");
+    if (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr) {
+      throw_invalid(
+        "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
+        "level");
+    }
+    std::vector<HostStagingOptions const*> group_stagings;
+    group_stagings.reserve(options.reactor_groups.size());
+    for (std::size_t i = 0; i < options.reactor_groups.size(); ++i) {
+      auto const& group = options.reactor_groups[i];
+      if (group.device_id < 0) { throw_invalid("ReactorGroup device_id must be non-negative"); }
+      for (std::size_t j = 0; j < i; ++j) {
+        if (options.reactor_groups[j].device_id == group.device_id) {
+          throw_invalid("ReactorGroup device_id must be unique across reactor_groups");
+        }
+      }
+      if (group.num_read_reactors >
+          std::numeric_limits<std::size_t>::max() - group.num_write_reactors) {
+        throw_invalid("ReactorGroup reactor count overflows");
+      }
+      if (group.num_read_reactors + group.num_write_reactors == 0) {
+        throw_invalid("ReactorGroup needs at least one reactor");
+      }
+      for (int const cpu : group.cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) {
+          throw_invalid("ReactorGroup cpu id is out of valid range [0, CPU_SETSIZE)");
+        }
+      }
+      if (group.host_staging.has_value()) {
+        validate_host_staging(*group.host_staging);
+        group_stagings.push_back(&*group.host_staging);
+      }
+    }
+    validate_external_staging_blocks(group_stagings);
+  } else {
+    HostStagingOptions const* const top_staging = &options.host_staging;
+    validate_external_staging_blocks(std::span<HostStagingOptions const* const>{&top_staging, 1});
   }
-  if (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr) {
+  if (options.transport == TransportPolicy::POSIX_LIBCURL) {
     throw NotImplementedError(
-      "kvikio: caller-provided host staging blocks are not implemented yet");
+      "kvikio: the POSIX_LIBCURL transport of IoContext is not implemented yet");
   }
+  if (options.reactor_groups.empty() && options.io_uring.num_reactors == 0) {
+    throw_invalid("IoContext needs at least one reactor (io_uring.num_reactors)");
+  }
+}
+
+[[nodiscard]] std::size_t compute_planned_host_staging_bytes(IoContextOptions const& options)
+{
+  validate_transport_and_groups(options);
+  if (options.reactor_groups.empty()) {
+    return planned_pool_staging_bytes(options.host_staging, options.io_uring.num_reactors);
+  }
+  std::size_t total = 0;
+  for (auto const& group : options.reactor_groups) {
+    auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
+    auto const& effective_staging =
+      group.host_staging.has_value() ? *group.host_staging : options.host_staging;
+    auto const group_bytes = planned_pool_staging_bytes(effective_staging, group_reactors);
+    if (group_bytes > std::numeric_limits<std::size_t>::max() - total) {
+      throw_invalid("planned host staging size overflows");
+    }
+    total += group_bytes;
+  }
+  return total;
+}
+
+[[nodiscard]] std::string format_cuda_error(CUresult code, std::string_view context)
+{
+  char const* err_name = nullptr;
+  char const* err_str  = nullptr;
+  if (code == CUDA_ERROR_STUB_LIBRARY) {
+    err_name = "CUDA_ERROR_STUB_LIBRARY";
+    err_str  = "The CUDA driver loaded is a stub library";
+  } else {
+    try {
+      auto const& api = kvikio::cudaAPI::instance();
+      if (api.GetErrorName == nullptr || api.GetErrorName(code, &err_name) != CUDA_SUCCESS) {
+        err_name = nullptr;
+      }
+      if (api.GetErrorString == nullptr || api.GetErrorString(code, &err_str) != CUDA_SUCCESS) {
+        err_str = nullptr;
+      }
+    } catch (...) {
+      err_name = nullptr;
+      err_str  = nullptr;
+    }
+  }
+
+  std::string message;
+  if (!context.empty()) {
+    if (!context.starts_with("kvikio:")) { message += "kvikio: "; }
+    message.append(context);
+    message += ": ";
+  } else {
+    message += "kvikio: CUDA driver error: ";
+  }
+  if (err_name != nullptr) {
+    message += err_name;
+  } else {
+    message += "CUresult(" + std::to_string(static_cast<int>(code)) + ")";
+  }
+  if (err_str != nullptr) {
+    message += " (";
+    message += err_str;
+    message += ")";
+  }
+  return message;
+}
+
+[[nodiscard]] std::size_t count_total_workers(IoContextOptions const& options)
+{
+  if (options.reactor_groups.empty()) { return options.io_uring.num_reactors; }
+  std::size_t total = 0;
+  for (auto const& group : options.reactor_groups) {
+    auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
+    if (group_reactors > std::numeric_limits<std::size_t>::max() - total) {
+      throw_invalid("total reactor count overflows");
+    }
+    total += group_reactors;
+  }
+  return total;
+}
+
+void validate_options(IoContextOptions const& options)
+{
+  (void)compute_planned_host_staging_bytes(options);
+  (void)count_total_workers(options);
 }
 
 }  // namespace
@@ -273,10 +427,12 @@ IoContextImpl::IoContextImpl(IoContextOptions options)
         }
         throw std::system_error(error, std::generic_category(), what);
       }
-      _transport_kind = TransportKind::IO_URING;
-      _close          = new CloseState{_options.io_uring.num_reactors};
+      _transport_kind          = TransportKind::IO_URING;
+      auto const total_workers = count_total_workers(_options);
+      _close                   = new CloseState{total_workers};
       try {
-        _transport = make_io_uring_transport(_options.io_uring, _close);
+        _transport = make_io_uring_transport(
+          _options.io_uring, _options.host_staging, _options.reactor_groups, _close);
       } catch (...) {
         _close->release();
         throw;
@@ -303,9 +459,12 @@ IoContextImpl::~IoContextImpl()
     // self-joining (deadlock) or calling std::terminate() inside an embedded host process. A
     // detached thread cannot be joined during process teardown (`exit()`), which is why on-worker
     // destruction is strictly unsupported and callers must use `close()` + off-worker destruction.
-    KVIKIO_LOG_ERROR(
-      "kvikio: IoContext destroyed on its own reactor worker thread; call close() and destroy "
-      "from another thread");
+    try {
+      KVIKIO_LOG_ERROR(
+        "kvikio: IoContext destroyed on its own reactor worker thread; call close() and destroy "
+        "from another thread");
+    } catch (...) {
+    }
     assert(false && "IoContext must not be destroyed on its own reactor worker thread");
     auto* const raw_transport = _transport.release();
     auto* const raw_close     = std::exchange(_close, nullptr);
@@ -321,7 +480,10 @@ IoContextImpl::~IoContextImpl()
         (void)options;
       }).detach();
     } catch (...) {
-      KVIKIO_LOG_ERROR("kvikio: cannot start the thread that joins a closed IoContext's workers");
+      try {
+        KVIKIO_LOG_ERROR("kvikio: cannot start the thread that joins a closed IoContext's workers");
+      } catch (...) {
+      }
     }
   } else {
     assert(SubmitGate::current_thread_gate() != _close &&
@@ -378,7 +540,9 @@ BytesRequestDesc IoContextImpl::read(IoObject const& object,
                            options.priority,
                            on_chunk_ready,
                            options.direct_io,
-                           options.gds);
+                           options.gds,
+                           options.stream,
+                           options.device_id);
 }
 
 SourceRef IoContextImpl::close()
@@ -390,6 +554,18 @@ SourceRef IoContextImpl::close()
 IoContextImpl& IoContextAccess::impl(IoContext& context) { return *context._impl; }
 
 }  // namespace detail
+
+// -------------------------------------------------------------------------------------------------
+// CudaError
+
+CudaError::CudaError(CUresult code) : CudaError(code, {}) {}
+
+CudaError::CudaError(CUresult code, std::string_view context)
+  : std::runtime_error(detail::format_cuda_error(code, context)), _code{code}
+{
+}
+
+CudaError::~CudaError() noexcept = default;
 
 // -------------------------------------------------------------------------------------------------
 // IoObject
@@ -424,6 +600,13 @@ IoContext::IoContext(IoContextOptions options)
 IoContext::~IoContext() = default;
 
 TransportKind IoContext::transport() const noexcept { return _impl->transport_kind(); }
+
+std::size_t IoContext::planned_host_staging_bytes(IoContextOptions const& options)
+{
+  return detail::compute_planned_host_staging_bytes(options);
+}
+
+std::size_t IoContext::host_staging_bytes() const noexcept { return _impl->host_staging_bytes(); }
 
 IoObject IoContext::open(std::string_view path, OpenOptions const& options)
 {

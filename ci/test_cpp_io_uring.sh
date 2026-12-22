@@ -33,6 +33,68 @@ fi
 # Share CPM downloads (stdexec, gtest) across the builds below so stdexec is downloaded only once.
 export CPM_SOURCE_CACHE="${PWD}/cpp/.cpm-cache"
 
+run_gpu_tests=0
+if [[ "${KVIKIO_RUN_GPU_TESTS:-0}" == "1" ]]; then
+  if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+    echo "ERROR: KVIKIO_RUN_GPU_TESTS=1 was requested, but no CUDA GPU is available (nvidia-smi -L failed)." >&2
+    exit 1
+  fi
+  run_gpu_tests=1
+elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  run_gpu_tests=1
+fi
+
+gpu_count=0
+if [[ "${run_gpu_tests}" == "1" ]]; then
+  gpu_count=$(nvidia-smi -L | grep -c '^GPU ')
+  rapids-logger "Check GPU usage (${gpu_count} GPU(s) detected)"
+  nvidia-smi
+fi
+
+assert_no_gpu_skips() {
+  local log_file="$1"
+  local build_label="$2"
+  if grep -Eq 'Running 0 tests|no CUDA GPU available|io_uring_setup is not allowed here|io_uring unavailable|allocation counting requires' "${log_file}"; then
+    echo "ERROR: experimental_io_gpu tests (${build_label}) ran 0 tests or had forbidden skips." >&2
+    exit 1
+  fi
+  if [[ "${gpu_count}" -ge 2 ]]; then
+    if grep -Fq '[  SKIPPED ]' "${log_file}"; then
+      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips on ${gpu_count} GPUs." >&2
+      exit 1
+    fi
+  else
+    local unexpected_skips
+    unexpected_skips=$(
+      grep -F '[  SKIPPED ]' "${log_file}" \
+        | grep -Ev '\[  SKIPPED \] [0-9]+ tests?, listed below:' \
+        | grep -Ev '\[  SKIPPED \] IoContextGpuTest\.multi_gpu_grouping_auto_routing_and_cross_device_checks([[:space:]]|$)' \
+        || true
+    )
+    if [[ -n "${unexpected_skips}" ]]; then
+      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips (only multi-GPU test may skip on <2 GPUs):" >&2
+      printf '%s\n' "${unexpected_skips}" >&2
+      exit 1
+    fi
+  fi
+}
+
+run_filtered_gpu_gtest() {
+  local binary="$1"
+  local filter="$2"
+  local log_file="$3"
+  local sub_log
+  sub_log=$(mktemp)
+  "${binary}" --gtest_filter="${filter}" | tee "${sub_log}"
+  cat "${sub_log}" >> "${log_file}"
+  if ! grep -Eq '\[==========\] Running [1-9][0-9]* tests? from [1-9][0-9]* test suite' "${sub_log}"; then
+    echo "ERROR: ${binary} --gtest_filter='${filter}' executed 0 tests." >&2
+    rm -f "${sub_log}"
+    exit 1
+  fi
+  rm -f "${sub_log}"
+}
+
 rapids-logger "Build KvikIO (Release) with io_uring and remote support"
 cmake -S cpp -B cpp/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -54,9 +116,10 @@ fi
 
 rapids-logger "Run io_uring C++ tests (Release)"
 ctest_log=$(mktemp)
+gpu_ctest_log=$(mktemp)
 install_prefix=$(mktemp -d)
 consumer_dir=$(mktemp -d)
-trap 'rm -rf "${ctest_log}" "${install_prefix}" "${consumer_dir}"' EXIT
+trap 'rm -rf "${ctest_log}" "${gpu_ctest_log}" "${install_prefix}" "${consumer_dir}"' EXIT
 LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   ctest --test-dir cpp/build \
     --no-tests=error \
@@ -68,6 +131,18 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
 if grep -Fq "io_uring_setup is not allowed here" "${ctest_log}"; then
   echo "ERROR: io_uring tests were skipped because io_uring_setup is not allowed in this container." >&2
   exit 1
+fi
+
+if [[ "${run_gpu_tests}" == "1" ]]; then
+  rapids-logger "Run io_uring GPU C++ tests (Release)"
+  LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    ctest --test-dir cpp/build \
+      --no-tests=error \
+      --output-on-failure \
+      --verbose \
+      -L '^experimental_io_gpu$' \
+      | tee "${gpu_ctest_log}"
+  assert_no_gpu_skips "${gpu_ctest_log}" "Release"
 fi
 
 rapids-logger "Verify cmake --install and external find_package(kvikio) Debug-vs-Release consumer"
@@ -145,7 +220,8 @@ cmake -S cpp -B cpp/build-debug -G Ninja \
   -DKvikIO_BUILD_NSYS_PLUGIN=OFF \
   -DKvikIO_BUILD_TESTS=ON
 
-# IO_ALLOC_TEST requires an optimized build without sanitizer allocator interceptors.
+# IO_ALLOC_TEST and IoGpuAllocTest require an optimized build without sanitizer allocator
+# interceptors; IoGpuAllocLifetimeTest does not depend on the alloc hook and runs in Debug/ASan too.
 cmake --build cpp/build-debug \
   --target generate_ctest_json kvikio_experimental_asan_tests
 
@@ -156,6 +232,24 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     --verbose \
     -L '^experimental_io$' \
     -E '^IO_ALLOC_TEST$'
+
+if [[ "${run_gpu_tests}" == "1" ]]; then
+  rapids-logger "Run io_uring GPU C++ tests (Debug)"
+  LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    ctest --test-dir cpp/build-debug \
+      --no-tests=error \
+      --output-on-failure \
+      --verbose \
+      -L '^experimental_io_gpu$' \
+      -E '^IO_GPU_ALLOC_TEST$' \
+      | tee "${gpu_ctest_log}"
+  LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    run_filtered_gpu_gtest \
+      cpp/build-debug/gtests/IO_GPU_ALLOC_TEST \
+      'IoGpuAllocLifetimeTest.*' \
+      "${gpu_ctest_log}"
+  assert_no_gpu_skips "${gpu_ctest_log}" "Debug"
+fi
 
 # GCC emits false-positive -Wmaybe-uninitialized in libstdc++ <regex> under -O2 -fsanitize=address;
 # Release, Debug, and exp-only builds already enforce -DKvikIO_WARNINGS_AS_ERRORS=ON.
@@ -184,6 +278,30 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     --verbose \
     -L '^experimental_io$' \
     -E '^IO_ALLOC_TEST$'
+
+if [[ "${run_gpu_tests}" == "1" ]]; then
+  rapids-logger "Run io_uring GPU C++ tests under ASan + UBSan"
+  # CUDA maps pages near the ASan shadow gap; restrict protect_shadow_gap=0 to GPU suites
+  # so CPU ASan suites retain full shadow-gap protection.
+  ASAN_OPTIONS=detect_leaks=0:protect_shadow_gap=0 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    ctest --test-dir cpp/build-asan \
+      --no-tests=error \
+      --output-on-failure \
+      --verbose \
+      -L '^experimental_io_gpu$' \
+      -E '^IO_GPU_ALLOC_TEST$' \
+      | tee "${gpu_ctest_log}"
+  ASAN_OPTIONS=detect_leaks=0:protect_shadow_gap=0 \
+  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
+    run_filtered_gpu_gtest \
+      cpp/build-asan/gtests/IO_GPU_ALLOC_TEST \
+      'IoGpuAllocLifetimeTest.*' \
+      "${gpu_ctest_log}"
+  assert_no_gpu_skips "${gpu_ctest_log}" "ASan"
+fi
 
 # Keep this build last. Remove only liburing from the disposable CI environment without
 # re-solving the other dependencies or relying on cached channel metadata.

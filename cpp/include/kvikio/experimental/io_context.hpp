@@ -11,6 +11,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <variant>
@@ -38,16 +39,17 @@
  * Lifetimes & allocation budget:
  * - Single-slice `read()`/`write()` copy the slice struct by value; `batch_read()`, `write(span)`,
  *   and `ReadSlice::host_chunks` borrow backing arrays without copying. If started, keep borrowed
- *   arrays (original address, unmodified), `IoContext`, `user_data`, CUDA streams, and target
- *   buffers alive until terminal completion (see `batch_read()` and `ReadyChunkCallback` for
- *   unified early chunk-buffer reuse on local `io_uring`). Senders retain the opened `IoObject`
- *   state, so external handles may be dropped after the call. Use `stdexec::let_value` when
- *   returning senders over local arrays.
+ *   arrays (original address, unmodified), `IoContext`, `user_data`, CUDA streams (valid and not
+ *   in or changing CUDA stream-capture state), and target buffers alive until terminal completion
+ *   (see `batch_read()` and `ReadyChunkCallback` for unified early chunk-buffer reuse on local
+ *   `io_uring`). Senders retain the opened `IoObject` state, so external handles may be dropped
+ *   after the call. Use `stdexec::let_value` when returning senders over local arrays.
  * - On local `io_uring`, single reads and scatter `batch_read()` ops up to 16 chunks (without
  *   `> 1 GiB` contiguous chunk-ready tracking) perform zero heap allocations across call, connect,
- *   stop subscription, start, and completion (including short-read resumption). Wider scatter ops
- *   grow per-slot `iovec` storage once up to `IOV_MAX`; `> 1 GiB` contiguous slices with
- *   `on_chunk_ready` allocate one per-batch atomic counter array at call time.
+ *   stop subscription, start, and completion (including short-read resumption), with zero extra
+ *   threads or mutexes. Wider scatter ops grow per-slot `iovec` storage once up to `IOV_MAX`;
+ *   `> 1 GiB` contiguous slices with `on_chunk_ready` allocate one per-batch atomic counter array
+ *   at call time.
  *
  * @warning Inline callbacks (`set_value`, `set_error`, `set_stopped`, `ReadyChunkCallback`, and
  * inline continuations) run on a reactor worker thread or on the submitting thread (empty reads,
@@ -58,12 +60,13 @@
  * destroying the context.
  *
  * Current capability matrix (experimental — names and signatures may change):
- * - Implemented: local `io_uring` read-only `open()`, host `read()`/`batch_read()`
- *   (`DirectIoPolicy::AUTO` only; use `IoUringOptions::use_direct_io = false` for buffered reads),
- *   `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback, `stop_token`, `close()`.
- * - Not yet implemented (`NotImplementedError`): GPU `device_buffer` reads, `HostStagingOptions`
- *   pools, `reactor_groups`, writable `open()`, `write()`, `flush()`, per-request `DirectIoPolicy`
- *   overrides, `POSIX_LIBCURL`, and remote URI schemes.
+ * - Implemented: local `io_uring` read-only `open()`, host, pure-device, and dual-target
+ *   `read()`/`batch_read()` (`DirectIoPolicy::AUTO` only; use `IoUringOptions::use_direct_io =
+ *   false` for buffered reads), `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback,
+ *   `stop_token`, `close()`, `HostStagingOptions` pools, `reactor_groups` placement/routing, and
+ *   lazy `start()` device and stream resolution.
+ * - Not yet implemented (`NotImplementedError`): writable `open()`, `write()`, `flush()`,
+ *   per-request `DirectIoPolicy` overrides, `POSIX_LIBCURL`, and remote URI schemes.
  */
 
 namespace kvikio::experimental {
@@ -73,6 +76,27 @@ class ObjectImpl;
 class IoContextImpl;
 struct IoContextAccess;
 }  // namespace detail
+
+/**
+ * @brief Error reported by the CUDA Driver API, carrying its `CUresult` status code.
+ *
+ * Callers can inspect `code()` to distinguish sticky context-invalidating failures (such as
+ * `CUDA_ERROR_ILLEGAL_ADDRESS`) from non-fatal errors.
+ */
+class KVIKIO_EXPORT CudaError : public std::runtime_error {
+ public:
+  explicit CudaError(CUresult code);
+  CudaError(CUresult code, std::string_view context);
+  CudaError(CudaError const&)            = default;
+  CudaError& operator=(CudaError const&) = default;
+  ~CudaError() noexcept override;
+
+  /// The CUDA Driver API status code that triggered this error.
+  [[nodiscard]] CUresult code() const noexcept { return _code; }
+
+ private:
+  CUresult _code{CUDA_SUCCESS};
+};
 
 /**
  * @brief Options of an `IoContext`, fixed for its lifetime.
@@ -98,7 +122,13 @@ struct ReadOptions {
   DirectIoPolicy direct_io{DirectIoPolicy::AUTO};  ///< direct I/O vs page-cache policy
   GdsPolicy gds{GdsPolicy::AUTO};                  ///< GPUDirect Storage policy
   /// CUDA stream for device transfers (null = legacy default stream; ignored for host-only I/O).
-  /// `CU_STREAM_PER_THREAD` binds on the `start()` thread; pass an explicit stream across threads.
+  /// Device transfers operate on the target GPU's primary CUDA context; named streams must belong
+  /// to that primary context (mismatched/non-primary streams fail with
+  /// `CudaError(CUDA_ERROR_INVALID_CONTEXT)` via `set_error`).
+  /// `CU_STREAM_PER_THREAD` is not supported (throws `std::system_error(ENOTSUP)` synchronously;
+  /// pass an explicit `CUstream`). Must remain valid and must not be in or change CUDA
+  /// stream-capture state from `Operation::start()` until terminal completion (streams in active
+  /// or invalidated capture state are rejected with `CudaError`).
   CUstream stream{nullptr};
   /// Target GPU device ID (-1 resolves from the device pointer; ignored for host-only I/O).
   int device_id{-1};
@@ -213,6 +243,20 @@ class KVIKIO_EXPORT IoContext {
 
   /// The transport the context selected.
   [[nodiscard]] TransportKind transport() const noexcept;
+
+  /**
+   * @brief Exact total pinned host staging bytes that constructing `IoContext(options)` would hold.
+   *
+   * Validates transport, staging, and reactor-group configuration without making any CUDA calls
+   * or allocating any host staging memory.
+   *
+   * @throws std::invalid_argument for invalid transport, staging, or reactor-group options.
+   * @throws NotImplementedError for transports not yet implemented (such as `POSIX_LIBCURL`).
+   */
+  [[nodiscard]] static std::size_t planned_host_staging_bytes(IoContextOptions const& options);
+
+  /// Total pinned host staging bytes currently held by this context (0 for a host-only context).
+  [[nodiscard]] std::size_t host_staging_bytes() const noexcept;
 
   /**
    * @brief Open a local regular file (bare path or strict `file:` URI) bound to this `IoContext`.

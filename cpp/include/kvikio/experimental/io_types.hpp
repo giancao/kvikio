@@ -122,9 +122,11 @@ struct IoUringOptions {
  *
  * Defaults to a host-only context (`budget_bytes == 0` and no `blocks`), avoiding CUDA driver
  * calls or pinned memory allocation on host-only or GPU-less machines. To enable device transfers,
- * either supply `blocks` (page-locked, portable, 4 KiB aligned, `block_bytes` each, valid while
- * `blocks_owner` lives), or set a non-zero `budget_bytes` per reactor (allocated in `block_bytes`
- * blocks). Setting both a non-zero `budget_bytes` and non-empty `blocks` (or `blocks_owner`) in
+ * either supply `blocks` (each block must be entirely page-locked, portable, 4 KiB aligned,
+ * `block_bytes` each, non-overlapping, and valid while `blocks_owner` lives; construction performs
+ * O(1) endpoint `cuMemHostGetFlags` sanity checks per block), or set a non-zero `budget_bytes` per
+ * reactor (allocated in `block_bytes` blocks). Setting both a non-zero `budget_bytes` and non-empty
+ * `blocks` (or `blocks_owner`) in
  * the same `HostStagingOptions` throws `std::invalid_argument`. When `blocks` is supplied for a
  * pool or `ReactorGroup` with `N` total reactors (`num_read_reactors + num_write_reactors`),
  * `blocks.size()` must be at least `N` and is partitioned into disjoint per-reactor slices (one
@@ -283,7 +285,14 @@ struct ReadyChunkCallback {
  *
  * A slice has a host target, a device target, or both. The host target is either one contiguous
  * buffer of `range.size` bytes (`host_buffer`), or scatter chunks (`host_chunks`, accepted by
- * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. When both
+ * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. Pure
+ * host reads accept any host memory; pure device reads stage through the context's pinned host
+ * staging pool. Dual-target slices (host target plus `device_buffer`) require that the caller's
+ * H2D-source host memory (covering `device_range.value_or(range)`) be CUDA page-locked (pinned;
+ * `PORTABLE` across devices) so H2D runs asynchronously without stalling reactor workers. The
+ * transport performs an O(1) endpoint sanity check (`cuMemHostGetFlags` on start/end bytes of each
+ * H2D source segment, without per-page interior walks) and rejects unpinned targets with
+ * `std::invalid_argument` via `set_error`. When both
  * a host target and `device_buffer` are set, `device_range` may name a non-empty subrange of
  * `range` to copy into `device_buffer` (for example, filling a page-aligned host cache chunk while
  * copying only the requested unaligned window to GPU memory); when unset, all of `range` is copied

@@ -16,11 +16,13 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -34,6 +36,7 @@
 #include <gtest/gtest.h>
 
 #include <kvikio/detail/utils.hpp>
+#include <kvikio/experimental/io_context.hpp>
 
 #include "experimental/io_uring/io_uring_planner.hpp"
 #include "experimental/io_uring/io_uring_ring.hpp"
@@ -586,6 +589,7 @@ TEST(IoUringPlannerTest, plan_next_op_handles_direct_buffered_eof_padding_and_wi
     EXPECT_EQ(step.bytes, wide_bytes);
     EXPECT_EQ(op.iovecs.size(), chunk_count);
     EXPECT_EQ(op.chunks.count, chunk_count);
+    EXPECT_GE(op.iovecs.capacity(), kd::wide_iovec_capacity);
 
     // Moving a spilled IovecVec resets the source to an empty, valid inline state.
     auto const* const spilled = op.iovecs.data();
@@ -602,6 +606,20 @@ TEST(IoUringPlannerTest, plan_next_op_handles_direct_buffered_eof_padding_and_wi
     ASSERT_EQ(moved_op.iovecs.size(), 1U);
     EXPECT_EQ(moved_op.iovecs.front().iov_base, backing.data() + block);
     EXPECT_EQ(moved_op.iovecs.front().iov_len, block / 2);
+
+    // Explicit `reserve(64)` honors exact pre-reservation instead of jumping straight to IOV_MAX.
+    kd::IovecVec pre_reserved;
+    pre_reserved.reserve(64);
+    EXPECT_EQ(pre_reserved.capacity(), 64U);
+    for (std::size_t i = 0; i < 64; ++i) {
+      pre_reserved.push_back(iovec{backing.data(), block});
+    }
+    EXPECT_EQ(pre_reserved.size(), 64U);
+    EXPECT_EQ(pre_reserved.capacity(), 64U);
+    // Overflowing beyond the pre-reserved 64 entries spills once to `wide_iovec_capacity`.
+    pre_reserved.push_back(iovec{backing.data(), block});
+    EXPECT_EQ(pre_reserved.size(), 65U);
+    EXPECT_GE(pre_reserved.capacity(), kd::wide_iovec_capacity);
   }
 }
 
@@ -705,4 +723,284 @@ TEST(IoUringOpTest, physical_expansion_publishes_chunks_independently)
   EXPECT_TRUE(core.settled);
   EXPECT_FALSE(core.stopped);
   EXPECT_EQ(core.error, nullptr);
+}
+
+// -------------------------------------------------------------------------------------------------
+// IoUringRing fixed buffers and timed CQE wait
+
+TEST(IoUringRingTest, register_buffers_read_fixed_and_wait_cqe_timeout)
+{
+  try {
+    PatternFile const file{2 * block};
+    auto const obj = kd::LocalFile::open_read(file.path(), false);
+    kd::IoUringRing ring{8};
+    EXPECT_FALSE(ring.has_registered_buffers());
+    EXPECT_FALSE(ring.register_buffers({}));
+    EXPECT_FALSE(ring.has_registered_buffers());
+
+    AlignedBuffer first{block};
+    AlignedBuffer second{block};
+    std::array<::iovec, 2> const iovs{
+      ::iovec{first.data(), block},
+      ::iovec{second.data(), block},
+    };
+    kd::FileDescriptor wake_fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    ASSERT_TRUE(static_cast<bool>(wake_fd));
+    constexpr std::uint64_t wake_tag = std::numeric_limits<std::uint64_t>::max();
+    bool wake_armed                  = false;
+
+    if (ring.register_buffers(iovs)) {
+      EXPECT_TRUE(ring.has_registered_buffers());
+
+      constexpr std::uint64_t tag = 0x5678ULL;
+      auto* const sqe             = ring.get_sqe();
+      ASSERT_NE(sqe, nullptr);
+      io_uring_prep_read_fixed(
+        sqe, obj->buffered_fd(), second.data(), static_cast<unsigned>(block), block, 1);
+      io_uring_sqe_set_data64(sqe, tag);
+
+      std::size_t inflight = 0;
+      std::stop_source stop_source;
+      ASSERT_EQ(ring.submit(1, inflight, stop_source.get_token()), 0);
+      EXPECT_EQ(inflight, 1U);
+
+      ASSERT_EQ(ring.wait_cqe_timeout(wake_fd.get(), wake_tag, wake_armed, std::chrono::seconds{2}),
+                0);
+      std::array<::io_uring_cqe*, 4> cqes{};
+      auto const reaped = ring.peek(cqes);
+      ASSERT_GE(reaped, 1U);
+      bool saw_read = false;
+      for (std::size_t i = 0; i < reaped; ++i) {
+        auto* const cqe = cqes[i];
+        if (io_uring_cqe_get_data64(cqe) == tag) {
+          saw_read = true;
+          EXPECT_EQ(cqe->res, static_cast<int>(block));
+        }
+        ring.seen(cqe);
+      }
+      EXPECT_TRUE(saw_read);
+
+      EXPECT_TRUE(kvikio::test::holds_pattern(second.data(), block, block));
+
+      ring.unregister_buffers();
+      EXPECT_FALSE(ring.has_registered_buffers());
+    }
+
+    // Idle timed waits (positive, zero, and negative timeouts) return cleanly without hanging.
+    for (auto const timeout : {std::chrono::nanoseconds{std::chrono::milliseconds{20}},
+                               std::chrono::nanoseconds{0},
+                               std::chrono::nanoseconds{std::chrono::milliseconds{-5}}}) {
+      EXPECT_EQ(ring.wait_cqe_timeout(wake_fd.get(), wake_tag, wake_armed, timeout), 0);
+      EXPECT_EQ(ring.cq_ready(), 0U);
+    }
+  } catch (std::system_error const& e) {
+    if (e.code() == std::errc::operation_not_permitted ||
+        e.code() == std::errc::permission_denied || e.code() == std::errc::function_not_supported) {
+      GTEST_SKIP() << "io_uring_setup is not allowed here: " << e.what();
+    }
+    throw;
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// IoUringPlanner dynamic target, alignment, and coalescing
+
+TEST(IoUringPlannerTest, dynamic_io_target_is_backlog_and_slot_aware)
+{
+  constexpr std::size_t small_block = 64UL << 10;
+  EXPECT_EQ(kd::dynamic_io_target(1, 64, small_block), kd::min_dynamic_io_size);
+  EXPECT_EQ(kd::dynamic_io_target(2UL << 20, 64, small_block), 2UL << 20);
+  EXPECT_EQ(kd::dynamic_io_target(64UL << 20, 64, small_block), 4UL << 20);
+  EXPECT_EQ(kd::dynamic_io_target(64UL << 20, 512, small_block), kd::max_dynamic_io_size);
+  EXPECT_EQ(kd::dynamic_io_target(64UL << 20, 0, small_block), 0U);
+  EXPECT_EQ(kd::dynamic_io_target(64UL << 20, 64, 0), 0U);
+
+  constexpr std::size_t big_block = 1UL << 20;
+  EXPECT_EQ(kd::dynamic_io_target(1, 64, big_block), big_block);
+  EXPECT_EQ(kd::dynamic_io_target(3 * big_block + 1, 64, big_block), 4 * big_block);
+  EXPECT_EQ(kd::dynamic_io_target(kd::max_dynamic_io_size, 3, big_block), 3 * big_block);
+  EXPECT_EQ(kd::dynamic_io_target(kd::max_dynamic_io_size, 1, 2 * kd::max_dynamic_io_size),
+            kd::max_dynamic_io_size);
+}
+
+TEST(IoUringPlannerTest, align_to_physical_handles_bounds_and_overflow)
+{
+  constexpr auto max_end = kd::max_file_range_end;
+
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 20'000),
+            (kx::ByteRange{4096, 12'288}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{4096, 8192}, 20'000), (kx::ByteRange{4096, 8192}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 10'000), (kx::ByteRange{4096, 8192}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{16'384, 4096}, 10'000), (kx::ByteRange{16'384, 0}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 20'000, 0),
+            (kx::ByteRange{5000, 9000}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 10'000, 0),
+            (kx::ByteRange{5000, 5000}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{5000, 9000}, 20'000, 3000),
+            (kx::ByteRange{3000, 12'000}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{max_end - 1, 10}, max_end),
+            (kx::ByteRange{max_end - 4095, 4095}));
+  EXPECT_EQ(kd::align_to_physical(kx::ByteRange{max_end, 1}, max_end), (kx::ByteRange{0, 0}));
+}
+
+// -------------------------------------------------------------------------------------------------
+// planned_host_staging_bytes (GPU-free)
+
+TEST(IoContextAccountingTest, planned_host_staging_bytes)
+{
+  // Host-only default.
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(kx::IoContextOptions{}), 0U);
+
+  // Self-allocated flat pool with budget floor rounding.
+  {
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors     = 4;
+    opts.host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.host_staging.budget_bytes = (std::size_t{3} << 20) + 8192;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), std::size_t{12} << 20);
+  }
+
+  // External blocks on flat pool.
+  {
+    constexpr std::size_t blk = std::size_t{64} << 10;
+    AlignedBuffer slab{5 * blk};
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors    = 3;
+    opts.host_staging.block_bytes = blk;
+    for (std::size_t i = 0; i < 5; ++i) {
+      opts.host_staging.blocks.push_back(slab.data() + i * blk);
+    }
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 5 * blk);
+  }
+
+  // Per-GPU reactor groups: inherited budget + per-group external blocks + explicit host-only.
+  {
+    constexpr std::size_t blk = std::size_t{512} << 10;
+    AlignedBuffer slab{5 * blk};
+    kx::IoContextOptions opts;
+    opts.host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.host_staging.budget_bytes = std::size_t{2} << 20;
+
+    kx::ReactorGroup group0;
+    group0.device_id          = 0;
+    group0.num_read_reactors  = 2;
+    group0.num_write_reactors = 1;
+
+    kx::ReactorGroup group1;
+    group1.device_id                 = 1;
+    group1.num_read_reactors         = 2;
+    group1.num_write_reactors        = 0;
+    group1.host_staging              = kx::HostStagingOptions{};
+    group1.host_staging->block_bytes = blk;
+    for (std::size_t i = 0; i < 5; ++i) {
+      group1.host_staging->blocks.push_back(slab.data() + i * blk);
+    }
+
+    kx::ReactorGroup group2;
+    group2.device_id         = 2;
+    group2.num_read_reactors = 1;
+    group2.host_staging      = kx::HostStagingOptions{};
+
+    opts.reactor_groups = {group0, group1, group2};
+    // group0: 3 * 2 MiB = 6 MiB; group1: 5 * 512 KiB = 2.5 MiB; group2: 0.
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), (std::size_t{6} << 20) + 5 * blk);
+  }
+
+  // Invalid option combinations throw std::invalid_argument; unimplemented transports throw
+  // NotImplementedError after validating staging and reactor-group options.
+  {
+    kx::IoContextOptions bad_transport;
+    bad_transport.transport = static_cast<kx::TransportPolicy>(99);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_transport),
+                 std::invalid_argument);
+
+    kx::IoContextOptions posix_opts;
+    posix_opts.transport             = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_opts.io_uring.num_reactors = 0;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_opts),
+                 kx::NotImplementedError);
+
+    kx::IoContextOptions posix_bad_staging;
+    posix_bad_staging.transport                 = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_bad_staging.host_staging.budget_bytes = 4096;
+    posix_bad_staging.host_staging.block_bytes  = 1000;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_bad_staging),
+                 std::invalid_argument);
+
+    kx::IoContextOptions posix_bad_group;
+    posix_bad_group.transport = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_bad_group.reactor_groups.push_back(kx::ReactorGroup{});  // device_id == -1
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_bad_group),
+                 std::invalid_argument);
+
+    kx::IoContextOptions neg_device;
+    neg_device.reactor_groups.push_back(kx::ReactorGroup{});  // default device_id == -1
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(neg_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions explicit_neg_device;
+    explicit_neg_device.reactor_groups.push_back(kx::ReactorGroup{-2});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(explicit_neg_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions dup_device;
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{0});
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{1});
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{0});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(dup_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions zero_reactors;
+    zero_reactors.io_uring.num_reactors = 0;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(zero_reactors),
+                 std::invalid_argument);
+
+    constexpr std::size_t small_blk = 4096;
+    AlignedBuffer slab{4 * small_blk};
+    kx::IoContextOptions too_few_blocks;
+    too_few_blocks.io_uring.num_reactors    = 4;
+    too_few_blocks.host_staging.block_bytes = small_blk;
+    too_few_blocks.host_staging.blocks      = {
+      slab.data(), slab.data() + small_blk, slab.data() + 2 * small_blk};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(too_few_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions owner_no_blocks;
+    owner_no_blocks.host_staging.blocks_owner = std::make_shared<int>(1);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(owner_no_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions top_blocks_with_groups;
+    top_blocks_with_groups.host_staging.block_bytes = small_blk;
+    top_blocks_with_groups.host_staging.blocks.push_back(slab.data());
+    top_blocks_with_groups.reactor_groups.push_back(kx::ReactorGroup{0});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(top_blocks_with_groups),
+                 std::invalid_argument);
+
+    kx::IoContextOptions empty_group;
+    kx::ReactorGroup zero_group;
+    zero_group.device_id         = 0;
+    zero_group.num_read_reactors = 0;
+    empty_group.reactor_groups.push_back(zero_group);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(empty_group),
+                 std::invalid_argument);
+
+    kx::IoContextOptions group_too_few_blocks;
+    kx::ReactorGroup group;
+    group.device_id                 = 0;
+    group.num_read_reactors         = 2;
+    group.num_write_reactors        = 1;
+    group.host_staging              = kx::HostStagingOptions{};
+    group.host_staging->block_bytes = small_blk;
+    group.host_staging->blocks      = {slab.data(), slab.data() + small_blk};
+    group_too_few_blocks.reactor_groups.push_back(group);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(group_too_few_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions overflow;
+    overflow.io_uring.num_reactors     = 4;
+    overflow.host_staging.block_bytes  = 4096;
+    overflow.host_staging.budget_bytes = std::numeric_limits<std::size_t>::max();
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(overflow), std::invalid_argument);
+  }
 }
